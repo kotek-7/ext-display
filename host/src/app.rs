@@ -1,0 +1,221 @@
+use crate::display::{DisplayState, VirtualDisplayTest};
+use crate::preview::draw_display_output;
+use eframe::egui;
+use std::time::Duration;
+
+#[derive(Default)]
+pub struct HostApp {
+    test: VirtualDisplayTest,
+}
+
+impl eframe::App for HostApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.test.tick(&ctx);
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Ext Display Host");
+                ui.separator();
+                status_badge(ui, self.test.state);
+            });
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(310.0, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        settings_panel(ui, &mut self.test);
+                    },
+                );
+
+                ui.separator();
+
+                ui.allocate_ui_with_layout(
+                    ui.available_size(),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.heading("仮想出力");
+                        ui.add_space(8.0);
+                        draw_display_output(ui, &self.test);
+                    },
+                );
+            });
+        });
+    }
+}
+
+impl Drop for HostApp {
+    fn drop(&mut self) {
+        if matches!(
+            self.test.state,
+            DisplayState::Starting | DisplayState::Running | DisplayState::Failed
+        ) {
+            self.test.stop();
+        }
+    }
+}
+
+fn settings_panel(ui: &mut egui::Ui, test: &mut VirtualDisplayTest) {
+    ui.heading("仮想ディスプレイテスト");
+    ui.add_space(8.0);
+
+    ui.label("表示名");
+    ui.text_edit_singleline(&mut test.config.name);
+
+    ui.add_space(10.0);
+    ui.label("解像度");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut test.config.width)
+                .range(320..=7680)
+                .speed(16),
+        );
+        ui.label("x");
+        ui.add(
+            egui::DragValue::new(&mut test.config.height)
+                .range(180..=4320)
+                .speed(16),
+        );
+    });
+
+    ui.add(
+        egui::Slider::new(&mut test.config.refresh_rate, 15..=144)
+            .text("リフレッシュレート")
+            .suffix(" Hz"),
+    );
+    ui.add(
+        egui::Slider::new(&mut test.config.scale, 0.5..=3.0)
+            .text("スケール")
+            .step_by(0.25),
+    );
+
+    if ui.button("環境チェック").clicked() {
+        test.probe_display();
+    }
+
+    ui.add_space(16.0);
+    ui.horizontal(|ui| {
+        let can_start = matches!(test.state, DisplayState::Stopped | DisplayState::Failed);
+        if ui
+            .add_enabled(can_start, egui::Button::new("開始"))
+            .clicked()
+        {
+            test.start();
+        }
+
+        let can_stop = matches!(test.state, DisplayState::Starting | DisplayState::Running);
+        if ui
+            .add_enabled(can_stop, egui::Button::new("停止"))
+            .clicked()
+        {
+            test.stop();
+        }
+
+        if ui.button("時間リセット").clicked() {
+            test.reset_stats();
+        }
+    });
+
+    if let Some(error) = &test.last_error {
+        ui.add_space(10.0);
+        ui.colored_label(egui::Color32::from_rgb(202, 70, 70), error);
+    }
+
+    ui.add_space(10.0);
+    ui.label("状態詳細");
+    ui.monospace(&test.status_message);
+    ui.add_space(8.0);
+    ui.label("キャプチャ");
+    ui.monospace(&test.capture_status);
+
+    ui.add_space(18.0);
+    ui.separator();
+    ui.add_space(12.0);
+    stats_grid(ui, test);
+}
+
+fn status_badge(ui: &mut egui::Ui, state: DisplayState) {
+    let text = state.label();
+    let color = state.color();
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.16))
+        .stroke(egui::Stroke::new(1.0, color))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.colored_label(color, text);
+        });
+}
+
+fn stats_grid(ui: &mut egui::Ui, test: &VirtualDisplayTest) {
+    egui::Grid::new("stats_grid")
+        .num_columns(2)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            stat_row(ui, "状態", test.state.label());
+            stat_row(ui, "稼働時間", &format_duration(test.uptime()));
+            if let Some(size) = test.frame_size() {
+                stat_row(ui, "映像", &format!("{}x{}", size[0], size[1]));
+            }
+            if test.capture_metrics.total_frames > 0 {
+                stat_row(
+                    ui,
+                    "capture fps",
+                    &format!("{:.1}", test.capture_metrics.fps),
+                );
+                stat_row(
+                    ui,
+                    "request wait",
+                    &format_millis(test.capture_metrics.request_latency),
+                );
+                stat_row(
+                    ui,
+                    "grab",
+                    &format_millis(test.capture_metrics.grab_duration),
+                );
+                stat_row(
+                    ui,
+                    "rgba convert",
+                    &format_millis(test.capture_metrics.convert_duration),
+                );
+                stat_row(
+                    ui,
+                    "UI latency",
+                    &format_millis(test.capture_metrics.ui_latency),
+                );
+                stat_row(
+                    ui,
+                    "dropped",
+                    &test.capture_metrics.dropped_frames.to_string(),
+                );
+            }
+            stat_row(
+                ui,
+                "出力",
+                &format!(
+                    "{}x{} @ {}Hz",
+                    test.config.width, test.config.height, test.config.refresh_rate
+                ),
+            );
+        });
+}
+
+fn stat_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(label);
+    ui.monospace(value);
+    ui.end_row();
+}
+
+fn format_duration(duration: Duration) -> String {
+    let total_secs = duration.as_secs();
+    let minutes = total_secs / 60;
+    let seconds = total_secs % 60;
+    format!("{minutes:02}:{seconds:02}")
+}
+
+fn format_millis(duration: Duration) -> String {
+    format!("{:.1} ms", duration.as_secs_f64() * 1000.0)
+}
