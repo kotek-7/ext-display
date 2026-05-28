@@ -1,13 +1,14 @@
 use crate::display::VirtualDisplayConfig;
+use eframe::egui;
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_void};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, Sender},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ type EvdiHandle = *mut c_void;
 const EVDI_AVAILABLE: i32 = 0;
 const BUFFER_ID: i32 = 1;
 const BYTES_PER_PIXEL: usize = 4;
+const EVENT_QUEUE_CAPACITY: usize = 8;
 const MAX_DIRTY_RECTS: usize = 16;
 const DRM_FORMAT_XRGB8888: u32 = fourcc(b'X', b'R', b'2', b'4');
 const DRM_FORMAT_XBGR8888: u32 = fourcc(b'X', b'B', b'2', b'4');
@@ -132,6 +134,11 @@ unsafe extern "C" {
     /// docs 上は unplug event が処理され、OS からはモニタが外れた状態になる。
     fn evdi_disconnect(handle: EvdiHandle);
 
+    /// cursor set/move event の通知を有効化または無効化する。
+    ///
+    /// 有効化すると `evdi_handle_events` 経由で cursor callback が呼ばれる。
+    fn evdi_enable_cursor_events(handle: EvdiHandle, enable: bool);
+
     /// クライアント側で確保した framebuffer 領域を `libevdi` に登録する。
     ///
     /// この関数自体は frame 用メモリを確保しない。`buffer.buffer` の寿命は呼び出し側が保つ。
@@ -167,7 +174,7 @@ unsafe extern "C" {
 
 pub struct EvdiDisplay {
     device: i32,
-    receiver: Receiver<EvdiEvent>,
+    events: EventQueue,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -182,7 +189,10 @@ impl fmt::Debug for EvdiDisplay {
 }
 
 impl EvdiDisplay {
-    pub fn create(config: &VirtualDisplayConfig) -> Result<(Self, String), String> {
+    pub fn create(
+        config: &VirtualDisplayConfig,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Result<(Self, String), String> {
         ensure_module_loaded()?;
         let device = find_available_device().or_else(|| {
             let added = unsafe { evdi_add_device() };
@@ -207,15 +217,24 @@ impl EvdiDisplay {
                 edid.len() as c_uint,
                 config.width.saturating_mul(config.height),
             );
+            evdi_enable_cursor_events(handle, true);
         }
 
-        let (sender, receiver) = mpsc::channel();
+        let events = EventQueue::default();
+        let sender = events.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
         let worker_config = config.clone();
         let worker_handle = EvdiWorkerHandle(handle);
         let worker = thread::spawn(move || {
-            run_worker_thread(device, worker_handle, worker_config, sender, worker_stop);
+            run_worker_thread(
+                device,
+                worker_handle,
+                worker_config,
+                sender,
+                worker_stop,
+                repaint_ctx,
+            );
         });
 
         let summary = format!(
@@ -225,7 +244,7 @@ impl EvdiDisplay {
         Ok((
             Self {
                 device,
-                receiver,
+                events,
                 stop_flag,
                 worker: Some(worker),
             },
@@ -234,11 +253,7 @@ impl EvdiDisplay {
     }
 
     pub fn drain_events(&mut self) -> Vec<EvdiEvent> {
-        let mut events = Vec::new();
-        while let Ok(event) = self.receiver.try_recv() {
-            events.push(event);
-        }
-        events
+        self.events.drain()
     }
 }
 
@@ -254,10 +269,10 @@ impl Drop for EvdiDisplay {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub size: [usize; 2],
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
     pub captured_at: Instant,
     pub request_latency: Duration,
     pub grab_duration: Duration,
@@ -272,6 +287,41 @@ pub enum EvdiEvent {
     Stopped,
 }
 
+#[derive(Clone, Default)]
+struct EventQueue {
+    inner: Arc<Mutex<VecDeque<EvdiEvent>>>,
+}
+
+impl EventQueue {
+    fn push(&self, event: EvdiEvent) {
+        let Ok(mut events) = self.inner.lock() else {
+            return;
+        };
+
+        match &event {
+            EvdiEvent::Frame(_) => {
+                events.retain(|queued| !matches!(queued, EvdiEvent::Frame(_)));
+            }
+            EvdiEvent::Status(_) => {
+                events.retain(|queued| !matches!(queued, EvdiEvent::Status(_)));
+            }
+            EvdiEvent::Error(_) | EvdiEvent::Stopped => {}
+        }
+
+        while events.len() >= EVENT_QUEUE_CAPACITY {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+
+    fn drain(&self) -> Vec<EvdiEvent> {
+        let Ok(mut events) = self.inner.lock() else {
+            return Vec::new();
+        };
+        events.drain(..).collect()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EvdiWorkerHandle(EvdiHandle);
 
@@ -284,14 +334,24 @@ fn run_worker_thread(
     device: i32,
     handle: EvdiWorkerHandle,
     config: VirtualDisplayConfig,
-    sender: Sender<EvdiEvent>,
+    sender: EventQueue,
     stop_flag: Arc<AtomicBool>,
+    repaint_ctx: Option<egui::Context>,
 ) {
-    if let Err(message) = run_frame_worker(device, handle, config, sender.clone(), stop_flag) {
+    if let Err(message) = run_frame_worker(
+        device,
+        handle,
+        config,
+        sender.clone(),
+        stop_flag,
+        repaint_ctx.clone(),
+    ) {
         log::error!("{message}");
-        let _ = sender.send(EvdiEvent::Error(message));
+        send_event(&sender, EvdiEvent::Error(message));
+        request_repaint(&repaint_ctx);
         cleanup_handle(device, handle.0);
-        let _ = sender.send(EvdiEvent::Stopped);
+        send_event(&sender, EvdiEvent::Stopped);
+        request_repaint(&repaint_ctx);
     }
 }
 
@@ -299,8 +359,9 @@ fn run_frame_worker(
     device: i32,
     handle: EvdiWorkerHandle,
     config: VirtualDisplayConfig,
-    sender: Sender<EvdiEvent>,
+    sender: EventQueue,
     stop_flag: Arc<AtomicBool>,
+    repaint_ctx: Option<egui::Context>,
 ) -> Result<(), String> {
     let handle = handle.0;
     let event_fd = unsafe { evdi_get_event_ready(handle) };
@@ -314,8 +375,8 @@ fn run_frame_worker(
         mode_changed_handler: Some(mode_changed_handler),
         update_ready_handler: Some(update_ready_handler),
         crtc_state_handler: Some(crtc_state_handler),
-        cursor_set_handler: None,
-        cursor_move_handler: None,
+        cursor_set_handler: Some(cursor_set_handler),
+        cursor_move_handler: Some(cursor_move_handler),
         ddcci_data_handler: None,
         user_data: (&mut event_state as *mut WorkerEventState).cast(),
     };
@@ -323,10 +384,13 @@ fn run_frame_worker(
     let mut update_requested = false;
     let mut update_requested_at: Option<Instant> = None;
     let mut last_format = DRM_FORMAT_XRGB8888;
+    let mut metrics = WorkerMetrics::default();
 
-    sender
-        .send(EvdiEvent::Status("EVDI framebuffer 待機中".to_owned()))
-        .ok();
+    send_event(
+        &sender,
+        EvdiEvent::Status("EVDI framebuffer 待機中".to_owned()),
+    );
+    request_repaint(&repaint_ctx);
 
     while !stop_flag.load(Ordering::Relaxed) {
         if let Some(mode) = event_state.take_mode() {
@@ -345,13 +409,15 @@ fn run_frame_worker(
                 }
                 update_requested = false;
                 update_requested_at = None;
-                sender
-                    .send(EvdiEvent::Status(format!(
+                send_event(
+                    &sender,
+                    EvdiEvent::Status(format!(
                         "EVDI capture: {width}x{height} @ {}Hz / {}",
                         mode.refresh_rate,
                         format_name(mode.pixel_format)
-                    )))
-                    .ok();
+                    )),
+                );
+                request_repaint(&repaint_ctx);
             }
         }
 
@@ -362,38 +428,60 @@ fn run_frame_worker(
                 config.width as usize,
                 config.height as usize,
             )?);
-            sender
-                .send(EvdiEvent::Status(format!(
+            send_event(
+                &sender,
+                EvdiEvent::Status(format!(
                     "EVDI capture: {}x{} の初期 buffer を登録",
                     config.width, config.height
-                )))
-                .ok();
+                )),
+            );
+            request_repaint(&repaint_ctx);
         }
 
         if event_state.take_update_ready() {
+            metrics.update_ready_events += 1;
             update_requested = false;
             let request_latency = update_requested_at
                 .take()
                 .map(|requested_at| requested_at.elapsed())
                 .unwrap_or_default();
             if let Some(buffer) = registered.as_mut() {
-                grab_and_send_frame(handle, buffer, last_format, request_latency, &sender);
+                let outcome = grab_and_send_frame(
+                    handle,
+                    buffer,
+                    last_format,
+                    request_latency,
+                    &event_state,
+                    &sender,
+                );
+                metrics.record_grab(outcome);
+                if outcome.sent_frame {
+                    request_repaint(&repaint_ctx);
+                }
             }
         }
 
         if !update_requested {
             let requested_at = Instant::now();
             let ready_now = unsafe { evdi_request_update(handle, BUFFER_ID) };
+            metrics.update_requests += 1;
             if ready_now {
+                metrics.ready_now += 1;
                 if let Some(buffer) = registered.as_mut() {
-                    grab_and_send_frame(
+                    let outcome = grab_and_send_frame(
                         handle,
                         buffer,
                         last_format,
                         requested_at.elapsed(),
+                        &event_state,
                         &sender,
                     );
+                    metrics.record_grab(outcome);
+                    if outcome.sent_frame {
+                        request_repaint(&repaint_ctx);
+                    }
                 }
+                metrics.log_if_due(&event_state);
                 continue;
             }
             update_requested = true;
@@ -405,13 +493,23 @@ fn run_frame_worker(
                 evdi_handle_events(handle, &mut event_context);
             }
         }
+        if event_state.take_cursor_changed() {
+            if let Some(buffer) = registered.as_mut() {
+                if send_cached_frame_with_cursor(buffer, &event_state, &sender) {
+                    metrics.record_cursor_frame();
+                    request_repaint(&repaint_ctx);
+                }
+            }
+        }
+
+        metrics.log_if_due(&event_state);
     }
 
     if registered.is_some() {
         unsafe { evdi_unregister_buffer(handle, BUFFER_ID) };
     }
     cleanup_handle(device, handle);
-    let _ = sender.send(EvdiEvent::Stopped);
+    send_event(&sender, EvdiEvent::Stopped);
     Ok(())
 }
 
@@ -440,13 +538,28 @@ fn poll_event_fd(fd: i32, timeout_ms: i32) -> Result<bool, String> {
     Ok(result > 0 && (poll_fd.revents & libc::POLLIN) != 0)
 }
 
+fn send_event(sender: &EventQueue, event: EvdiEvent) {
+    sender.push(event);
+}
+
+fn send_frame_event(sender: &EventQueue, frame: CapturedFrame) {
+    sender.push(EvdiEvent::Frame(frame));
+}
+
+fn request_repaint(ctx: &Option<egui::Context>) {
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+}
+
 fn grab_and_send_frame(
     handle: EvdiHandle,
     buffer: &mut RegisteredBuffer,
     pixel_format: u32,
     request_latency: Duration,
-    sender: &Sender<EvdiEvent>,
-) {
+    event_state: &WorkerEventState,
+    sender: &EventQueue,
+) -> GrabOutcome {
     let mut rect_count = buffer.rects.len() as c_int;
     let grab_started_at = Instant::now();
     unsafe {
@@ -455,11 +568,21 @@ fn grab_and_send_frame(
     let captured_at = Instant::now();
     let grab_duration = captured_at.duration_since(grab_started_at);
     if rect_count <= 0 {
-        return;
+        return GrabOutcome {
+            sent_frame: false,
+            rect_count,
+        };
     }
 
     let convert_started_at = Instant::now();
-    let rgba = convert_to_rgba(&buffer.pixels, pixel_format);
+    buffer.base_rgba = convert_to_rgba(&buffer.pixels, pixel_format);
+    let rgba = compose_cursor(
+        &buffer.base_rgba,
+        [buffer.width, buffer.height],
+        event_state,
+    )
+    .map(Arc::from)
+    .unwrap_or_else(|| Arc::from(buffer.base_rgba.clone().into_boxed_slice()));
     let frame = CapturedFrame {
         size: [buffer.width, buffer.height],
         rgba,
@@ -468,7 +591,88 @@ fn grab_and_send_frame(
         grab_duration,
         convert_duration: convert_started_at.elapsed(),
     };
-    let _ = sender.send(EvdiEvent::Frame(frame));
+    send_frame_event(sender, frame);
+    GrabOutcome {
+        sent_frame: true,
+        rect_count,
+    }
+}
+
+fn send_cached_frame_with_cursor(
+    buffer: &mut RegisteredBuffer,
+    event_state: &WorkerEventState,
+    sender: &EventQueue,
+) -> bool {
+    if buffer.base_rgba.is_empty() {
+        return false;
+    }
+    let Some(rgba) = compose_cursor(
+        &buffer.base_rgba,
+        [buffer.width, buffer.height],
+        event_state,
+    ) else {
+        return false;
+    };
+    let frame = CapturedFrame {
+        size: [buffer.width, buffer.height],
+        rgba: Arc::from(rgba.into_boxed_slice()),
+        captured_at: Instant::now(),
+        request_latency: Duration::ZERO,
+        grab_duration: Duration::ZERO,
+        convert_duration: Duration::ZERO,
+    };
+    send_frame_event(sender, frame);
+    true
+}
+
+fn compose_cursor(
+    base_rgba: &[u8],
+    base_size: [usize; 2],
+    event_state: &WorkerEventState,
+) -> Option<Vec<u8>> {
+    let cursor = event_state.cursor.as_ref()?;
+    let position = event_state.cursor_position?;
+    if !cursor.enabled {
+        return Some(base_rgba.to_vec());
+    }
+    if cursor.rgba.is_empty() {
+        return None;
+    }
+
+    let mut rgba = base_rgba.to_vec();
+    let base_width = base_size[0] as i32;
+    let base_height = base_size[1] as i32;
+    let cursor_width = cursor.size[0] as i32;
+    let cursor_height = cursor.size[1] as i32;
+    let origin_x = position[0].saturating_sub(cursor.hot[0]);
+    let origin_y = position[1].saturating_sub(cursor.hot[1]);
+
+    for cy in 0..cursor_height {
+        let y = origin_y + cy;
+        if y < 0 || y >= base_height {
+            continue;
+        }
+        for cx in 0..cursor_width {
+            let x = origin_x + cx;
+            if x < 0 || x >= base_width {
+                continue;
+            }
+            let src_index = ((cy as usize * cursor.size[0] + cx as usize) * 4) as usize;
+            let alpha = cursor.rgba[src_index + 3] as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let dst_index = ((y as usize * base_size[0] + x as usize) * 4) as usize;
+            for channel in 0..3 {
+                let src = cursor.rgba[src_index + channel] as u32;
+                let dst = rgba[dst_index + channel] as u32;
+                rgba[dst_index + channel] = ((src * alpha + dst * (255 - alpha)) / 255) as u8;
+            }
+            rgba[dst_index + 3] = 255;
+        }
+    }
+
+    Some(rgba)
 }
 
 fn convert_to_rgba(source: &[u8], pixel_format: u32) -> Vec<u8> {
@@ -524,6 +728,7 @@ struct RegisteredBuffer {
     width: usize,
     height: usize,
     pixels: Vec<u8>,
+    base_rgba: Vec<u8>,
     rects: Vec<EvdiRect>,
 }
 
@@ -548,6 +753,7 @@ impl RegisteredBuffer {
             width,
             height,
             pixels: vec![0; byte_len],
+            base_rgba: Vec::new(),
             rects: vec![EvdiRect::default(); MAX_DIRTY_RECTS],
         };
         // SAFETY: libevdi へ渡す pointers は buffer が所有する Vec の内部領域を指す。
@@ -582,6 +788,13 @@ struct WorkerEventState {
     update_ready: bool,
     dpms_mode: Option<i32>,
     crtc_state: Option<i32>,
+    cursor_changed: bool,
+    cursor_sets: u64,
+    cursor_moves: u64,
+    cursor_enabled: Option<bool>,
+    cursor_size: Option<[u32; 2]>,
+    cursor_position: Option<[i32; 2]>,
+    cursor: Option<CursorImage>,
 }
 
 impl WorkerEventState {
@@ -594,6 +807,19 @@ impl WorkerEventState {
         self.update_ready = false;
         ready
     }
+
+    fn take_cursor_changed(&mut self) -> bool {
+        let changed = self.cursor_changed;
+        self.cursor_changed = false;
+        changed
+    }
+}
+
+struct CursorImage {
+    enabled: bool,
+    hot: [i32; 2],
+    size: [usize; 2],
+    rgba: Vec<u8>,
 }
 
 extern "C" fn dpms_handler(dpms_mode: c_int, user_data: *mut c_void) {
@@ -620,6 +846,141 @@ extern "C" fn crtc_state_handler(crtc_state: c_int, user_data: *mut c_void) {
     }
 }
 
+extern "C" fn cursor_set_handler(cursor: EvdiCursorSet, user_data: *mut c_void) {
+    if let Some(state) = event_state(user_data) {
+        state.cursor_sets = state.cursor_sets.saturating_add(1);
+        state.cursor_enabled = Some(cursor.enabled != 0);
+        state.cursor_size = Some([cursor.width, cursor.height]);
+        state.cursor_changed = true;
+        state.cursor = copy_cursor_image(cursor);
+    }
+}
+
+extern "C" fn cursor_move_handler(cursor: EvdiCursorMove, user_data: *mut c_void) {
+    if let Some(state) = event_state(user_data) {
+        state.cursor_moves = state.cursor_moves.saturating_add(1);
+        state.cursor_position = Some([cursor.x, cursor.y]);
+        state.cursor_changed = true;
+    }
+}
+
+fn copy_cursor_image(cursor: EvdiCursorSet) -> Option<CursorImage> {
+    let width = cursor.width as usize;
+    let height = cursor.height as usize;
+    let expected_len = width.checked_mul(height)?.checked_mul(BYTES_PER_PIXEL)?;
+    if width == 0 || height == 0 || cursor.buffer.is_null() || cursor.buffer_length == 0 {
+        return Some(CursorImage {
+            enabled: cursor.enabled != 0,
+            hot: [cursor.hot_x, cursor.hot_y],
+            size: [width, height],
+            rgba: Vec::new(),
+        });
+    }
+
+    let buffer_len = cursor.buffer_length as usize;
+    let byte_len = if buffer_len >= expected_len {
+        expected_len
+    } else if buffer_len.checked_mul(BYTES_PER_PIXEL) == Some(expected_len) {
+        expected_len
+    } else {
+        return None;
+    };
+    let source = unsafe { std::slice::from_raw_parts(cursor.buffer.cast::<u8>(), byte_len) };
+    Some(CursorImage {
+        enabled: cursor.enabled != 0,
+        hot: [cursor.hot_x, cursor.hot_y],
+        size: [width, height],
+        rgba: convert_to_rgba(source, cursor.pixel_format),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GrabOutcome {
+    sent_frame: bool,
+    rect_count: c_int,
+}
+
+struct WorkerMetrics {
+    started_at: Instant,
+    last_log_at: Instant,
+    update_requests: u64,
+    ready_now: u64,
+    update_ready_events: u64,
+    grabs: u64,
+    empty_grabs: u64,
+    frames_sent: u64,
+    cursor_frames_sent: u64,
+    last_rect_count: c_int,
+    last_frame_at: Option<Instant>,
+}
+
+impl Default for WorkerMetrics {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            started_at: now,
+            last_log_at: now,
+            update_requests: 0,
+            ready_now: 0,
+            update_ready_events: 0,
+            grabs: 0,
+            empty_grabs: 0,
+            frames_sent: 0,
+            cursor_frames_sent: 0,
+            last_rect_count: 0,
+            last_frame_at: None,
+        }
+    }
+}
+
+impl WorkerMetrics {
+    fn record_grab(&mut self, outcome: GrabOutcome) {
+        self.grabs = self.grabs.saturating_add(1);
+        self.last_rect_count = outcome.rect_count;
+        if outcome.sent_frame {
+            self.frames_sent = self.frames_sent.saturating_add(1);
+            self.last_frame_at = Some(Instant::now());
+        } else {
+            self.empty_grabs = self.empty_grabs.saturating_add(1);
+        }
+    }
+
+    fn record_cursor_frame(&mut self) {
+        self.frames_sent = self.frames_sent.saturating_add(1);
+        self.cursor_frames_sent = self.cursor_frames_sent.saturating_add(1);
+        self.last_frame_at = Some(Instant::now());
+    }
+
+    fn log_if_due(&mut self, event_state: &WorkerEventState) {
+        let now = Instant::now();
+        if now.duration_since(self.last_log_at) < Duration::from_secs(2) {
+            return;
+        }
+        self.last_log_at = now;
+        log::info!(
+            "evdi metrics: uptime={} update_requests={} ready_now={} update_ready_events={} grabs={} empty_grabs={} frames_sent={} cursor_frames={} last_rects={} last_frame_age={} cursor_sets={} cursor_moves={} cursor_enabled={} cursor_size={} cursor_pos={}",
+            format_log_duration(now.duration_since(self.started_at)),
+            self.update_requests,
+            self.ready_now,
+            self.update_ready_events,
+            self.grabs,
+            self.empty_grabs,
+            self.frames_sent,
+            self.cursor_frames_sent,
+            self.last_rect_count,
+            format_optional_log_duration(
+                self.last_frame_at
+                    .map(|frame_at| now.duration_since(frame_at))
+            ),
+            event_state.cursor_sets,
+            event_state.cursor_moves,
+            format_optional_bool(event_state.cursor_enabled),
+            format_optional_u32_pair(event_state.cursor_size),
+            format_optional_i32_pair(event_state.cursor_position),
+        );
+    }
+}
+
 fn event_state(user_data: *mut c_void) -> Option<&'static mut WorkerEventState> {
     if user_data.is_null() {
         return None;
@@ -628,6 +989,34 @@ fn event_state(user_data: *mut c_void) -> Option<&'static mut WorkerEventState> 
     // libevdi は evdi_handle_events 呼び出し中に同じ worker thread で callback を呼ぶため、
     // この参照は callback 処理中だけ有効な一時参照として扱う。
     Some(unsafe { &mut *user_data.cast::<WorkerEventState>() })
+}
+
+fn format_log_duration(duration: Duration) -> String {
+    format!("{:.1}ms", duration.as_secs_f64() * 1000.0)
+}
+
+fn format_optional_log_duration(duration: Option<Duration>) -> String {
+    duration
+        .map(format_log_duration)
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+fn format_optional_bool(value: Option<bool>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+fn format_optional_u32_pair(value: Option<[u32; 2]>) -> String {
+    value
+        .map(|[x, y]| format!("{x}x{y}"))
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+fn format_optional_i32_pair(value: Option<[i32; 2]>) -> String {
+    value
+        .map(|[x, y]| format!("{x},{y}"))
+        .unwrap_or_else(|| "none".to_owned())
 }
 
 pub fn probe() -> Result<String, String> {
