@@ -4,7 +4,10 @@
 //! worker event を drain して UI preview 用 snapshot と配信用 latest frame に反映する。
 //! 配信は egui の repaint に依存させず、`frame_source` から直接最新 frame を読む。
 
-use crate::evdi::{self, CapturedFrame, EvdiDisplay, EvdiEvent};
+use crate::{
+    evdi::{self, CapturedFrame, EvdiDisplay, EvdiEvent},
+    profile,
+};
 use eframe::egui;
 use std::sync::{
     Arc, Mutex,
@@ -257,6 +260,7 @@ impl VirtualDisplayTest {
     }
 
     fn sync_from_shared(&mut self, ctx: &egui::Context) {
+        let _span = profile::span("display.sync_from_shared");
         let snapshot = self.shared.lock().ok().map(|shared| shared.clone());
         let Some(snapshot) = snapshot else {
             return;
@@ -302,6 +306,7 @@ impl VirtualDisplayTest {
     }
 
     fn update_texture(&mut self, ctx: &egui::Context) {
+        let _span = profile::span("display.update_texture");
         let Some(frame) = &self.current_frame else {
             return;
         };
@@ -309,6 +314,7 @@ impl VirtualDisplayTest {
         let image = if preview_size == frame.size {
             egui::ColorImage::from_rgba_unmultiplied(frame.size, &frame.rgba)
         } else {
+            let _span = profile::span("display.downscale_preview");
             let preview = downscale_rgba_nearest(&frame.rgba, frame.size, preview_size);
             egui::ColorImage::from_rgba_unmultiplied(preview_size, &preview)
         };
@@ -355,6 +361,7 @@ fn run_display_dispatcher(
 
         if let Ok(mut slot) = display.lock() {
             if let Some(display) = slot.as_mut() {
+                let _span = profile::span("display.dispatcher.drain_events");
                 for event in display.drain_events() {
                     match event {
                         EvdiEvent::Status(message) => {
@@ -406,7 +413,9 @@ fn run_display_dispatcher(
             if let Some(frame) = latest_frame {
                 snapshot.current_frame = Some(frame);
                 if let Ok(mut source) = frame_source.lock() {
+                    let _span = profile::span("display.dispatcher.update_frame_source");
                     *source = snapshot.current_frame.clone();
+                    profile::count("display.dispatcher.frame", 1);
                 }
                 changed = true;
             }

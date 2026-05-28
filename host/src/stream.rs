@@ -8,8 +8,7 @@
 //! stream worker は queue を持たず、`display::VirtualDisplayTest` が公開する latest frame を
 //! 毎 tick 読む。これにより browser 側が遅れても古い frame が蓄積しない。
 
-use crate::display::VirtualDisplayConfig;
-use crate::evdi::CapturedFrame;
+use crate::{display::VirtualDisplayConfig, evdi::CapturedFrame, profile};
 use axum::Router;
 use axum::extract::{
     State,
@@ -215,19 +214,35 @@ fn run_stream_push_worker(
     let frame_interval = Duration::from_secs_f32(1.0 / MAX_STREAM_FPS as f32);
     while !stop_flag.load(Ordering::Relaxed) {
         let tick_started_at = Instant::now();
-        let frame = source_frame
-            .as_ref()
-            .and_then(|source_frame| source_frame.lock().ok().and_then(|frame| frame.clone()));
+        let frame = {
+            let _span = profile::span("stream.source_frame.read");
+            source_frame
+                .as_ref()
+                .and_then(|source_frame| source_frame.lock().ok().and_then(|frame| frame.clone()))
+        };
         if let Some(frame) = frame {
-            if let Ok(mut session) = session.lock() {
-                if let Err(message) = session.push_frame(&frame) {
-                    log::warn!("{message}");
+            let session_lock = {
+                let _span = profile::span("stream.session.lock");
+                session.lock()
+            };
+            match session_lock {
+                Ok(mut session) => {
+                    if let Err(message) = session.push_frame(&frame) {
+                        log::warn!("{message}");
+                    }
+                }
+                Err(_) => {
+                    profile::count("stream.session.lock_failed", 1);
                 }
             }
+        } else {
+            profile::count("stream.source_frame.empty", 1);
         }
         let elapsed = tick_started_at.elapsed();
         if elapsed < frame_interval {
             thread::sleep(frame_interval - elapsed);
+        } else {
+            profile::count("stream.push_loop.overrun", 1);
         }
     }
 }
@@ -258,6 +273,7 @@ impl GstSession {
         config: &VirtualDisplayConfig,
         frame_size: [usize; 2],
     ) -> Result<Self, String> {
+        let _span = profile::span("stream.pipeline.build");
         let width = frame_size[0] as u32;
         let height = frame_size[1] as u32;
         let fps = config.refresh_rate.clamp(1, MAX_STREAM_FPS);
@@ -355,6 +371,7 @@ impl GstSession {
     }
 
     fn push_frame(&mut self, frame: &CapturedFrame) -> Result<(), String> {
+        let _span = profile::span("stream.push_frame.total");
         // appsrc の caps は frame size 固定なので、最初の frame で実サイズが違う場合だけ
         // pipeline を作り直す。配信中の動的 resize は未対応として明示的にエラーにする。
         if frame.size != self.frame_size {
@@ -377,9 +394,13 @@ impl GstSession {
 
         let duration_ns = 1_000_000_000_u64 / self.fps as u64;
         let pts_ns = self.started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let mut buffer = gst::Buffer::with_size(frame.rgba.len())
-            .map_err(|error| format!("GStreamer buffer 確保に失敗しました: {error}"))?;
+        let mut buffer = {
+            let _span = profile::span("stream.buffer.alloc");
+            gst::Buffer::with_size(frame.rgba.len())
+                .map_err(|error| format!("GStreamer buffer 確保に失敗しました: {error}"))?
+        };
         {
+            let _span = profile::span("stream.buffer.copy");
             let buffer = buffer
                 .get_mut()
                 .ok_or_else(|| "GStreamer buffer を mutable にできません".to_owned())?;
@@ -389,10 +410,14 @@ impl GstSession {
             buffer.set_pts(gst::ClockTime::from_nseconds(pts_ns));
             buffer.set_duration(gst::ClockTime::from_nseconds(duration_ns));
         }
-        self.appsrc
-            .push_buffer(buffer)
-            .map_err(|error| format!("GStreamer appsrc push に失敗しました: {error:?}"))?;
+        {
+            let _span = profile::span("stream.appsrc.push_buffer");
+            self.appsrc
+                .push_buffer(buffer)
+                .map_err(|error| format!("GStreamer appsrc push に失敗しました: {error:?}"))?;
+        }
         self.frame_index = self.frame_index.saturating_add(1);
+        profile::count("stream.frame_pushed", 1);
         Ok(())
     }
 
@@ -401,6 +426,7 @@ impl GstSession {
         sdp: &str,
         outgoing: mpsc::UnboundedSender<SignalMessage>,
     ) -> Result<(), String> {
+        let _span = profile::span("stream.webrtc.handle_offer");
         self.set_signal_sender(Some(outgoing.clone()));
         let sdp = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes())
             .map_err(|error| format!("browser offer SDP を parse できません: {error}"))?;
@@ -643,6 +669,7 @@ async fn handle_socket(socket: WebSocket, state: ServerState) {
     // 現状は 1 つの GstSession を共有し、browser 接続ごとに peer を作り直す。
     // 複数 browser の同時視聴は client count 表示上は可能だが、media peer は最後の接続が勝つ。
     state.clients.fetch_add(1, Ordering::Relaxed);
+    profile::count("stream.websocket.client_connected", 1);
     let (mut sender, mut receiver) = socket.split();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<SignalMessage>();
     if let Ok(mut session) = state.session.lock() {

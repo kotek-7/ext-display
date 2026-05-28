@@ -8,7 +8,7 @@
 //! event 後に `evdi_grab_pixels` で framebuffer を読む。カーソルは compositor から
 //! 別 event で届くため、最後に取得した base frame へ合成して配信する。
 
-use crate::display::VirtualDisplayConfig;
+use crate::{display::VirtualDisplayConfig, profile};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_void};
@@ -478,7 +478,10 @@ fn run_frame_worker(
         }
 
         if !update_requested {
-            let ready_now = unsafe { evdi_request_update(handle, BUFFER_ID) };
+            let ready_now = {
+                let _span = profile::span("evdi.request_update");
+                unsafe { evdi_request_update(handle, BUFFER_ID) }
+            };
             if ready_now {
                 if let Some(buffer) = registered.as_mut() {
                     let outcome =
@@ -493,6 +496,7 @@ fn run_frame_worker(
         }
 
         if poll_event_fd(event_fd, 16)? {
+            let _span = profile::span("evdi.handle_events");
             unsafe {
                 evdi_handle_events(handle, &mut event_context);
             }
@@ -523,6 +527,7 @@ fn cleanup_handle(device: i32, handle: EvdiHandle) {
 }
 
 fn poll_event_fd(fd: i32, timeout_ms: i32) -> Result<bool, String> {
+    let _span = profile::span("evdi.poll_event_fd");
     let mut poll_fd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -563,11 +568,15 @@ fn grab_and_send_frame(
     // EVDI が書き込む buffer は `RegisteredBuffer` が所有する BGRA/XRGB 系の生 pixel。
     // downstream は RGBA 前提なので、dirty rect があったときだけ全体を RGBA へ変換する。
     let mut rect_count = buffer.rects.len() as c_int;
-    unsafe {
-        evdi_grab_pixels(handle, buffer.rects.as_mut_ptr(), &mut rect_count);
-    }
-    let captured_at = Instant::now();
+    let captured_at = {
+        let _span = profile::span("evdi.grab_pixels");
+        unsafe {
+            evdi_grab_pixels(handle, buffer.rects.as_mut_ptr(), &mut rect_count);
+        }
+        Instant::now()
+    };
     if rect_count <= 0 {
+        profile::count("evdi.empty_grab", 1);
         return GrabOutcome { sent_frame: false };
     }
 
@@ -584,6 +593,7 @@ fn grab_and_send_frame(
         rgba,
         captured_at,
     };
+    profile::count("evdi.frame", 1);
     send_frame_event(sender, frame);
     GrabOutcome { sent_frame: true }
 }
@@ -610,6 +620,7 @@ fn send_cached_frame_with_cursor(
         rgba: Arc::from(rgba.into_boxed_slice()),
         captured_at: Instant::now(),
     };
+    profile::count("evdi.cursor_frame", 1);
     send_frame_event(sender, frame);
     true
 }
@@ -619,6 +630,7 @@ fn compose_cursor(
     base_size: [usize; 2],
     event_state: &WorkerEventState,
 ) -> Option<Vec<u8>> {
+    let _span = profile::span("evdi.compose_cursor");
     // EVDI cursor の位置は hot spot 基準なので、描画原点は hot spot 分だけ戻す。
     // alpha は straight alpha として扱い、RGB だけを合成して出力 alpha は不透明にする。
     let cursor = event_state.cursor.as_ref()?;
@@ -667,6 +679,7 @@ fn compose_cursor(
 }
 
 fn convert_to_rgba(source: &[u8], pixel_format: u32) -> Vec<u8> {
+    let _span = profile::span("evdi.convert_to_rgba");
     // EVDI/DRM の 32bpp format は byte order が複数あり得る。
     // appsrc と egui preview は RGBA に統一し、XRGB 系は alpha を 255 として扱う。
     let mut rgba = Vec::with_capacity(source.len());

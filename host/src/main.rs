@@ -11,6 +11,7 @@ mod display;
 mod evdi;
 mod fonts;
 mod preview;
+mod profile;
 mod stream;
 
 use eframe::egui;
@@ -18,6 +19,7 @@ use eframe::egui;
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,host=info"))
         .init();
+    profile::init();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
