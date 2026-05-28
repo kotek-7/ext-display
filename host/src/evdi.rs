@@ -1,3 +1,13 @@
+//! EVDI/libevdi から framebuffer を直接取得する backend。
+//!
+//! この module は `libevdi` の C ABI を薄く包み、EVDI handle を専用 worker thread に
+//! 移して扱う。handle が生きている間だけ OS 上の仮想モニタが接続状態になるため、
+//! cleanup は `evdi_disconnect` と `evdi_close` を必ず通す。
+//!
+//! capture 経路は `evdi_request_update` で更新を要求し、即時または `update_ready`
+//! event 後に `evdi_grab_pixels` で framebuffer を読む。カーソルは compositor から
+//! 別 event で届くため、最後に取得した base frame へ合成して配信する。
+
 use crate::display::VirtualDisplayConfig;
 use eframe::egui;
 use std::collections::VecDeque;
@@ -172,6 +182,10 @@ unsafe extern "C" {
     fn evdi_get_event_ready(handle: EvdiHandle) -> c_int;
 }
 
+/// 実行中の EVDI 接続。
+///
+/// `Drop` が worker thread の停止と handle cleanup を担当する。UI 側には raw handle を
+/// 露出しない。
 pub struct EvdiDisplay {
     device: i32,
     events: EventQueue,
@@ -189,6 +203,10 @@ impl fmt::Debug for EvdiDisplay {
 }
 
 impl EvdiDisplay {
+    /// 利用可能な EVDI card を開き、仮想出力として接続する。
+    ///
+    /// `evdi_connect` 後に worker thread を起動し、framebuffer 更新と cursor event を
+    /// `EvdiEvent` として `drain_events` から取得できるようにする。
     pub fn create(
         config: &VirtualDisplayConfig,
         repaint_ctx: Option<egui::Context>,
@@ -252,6 +270,10 @@ impl EvdiDisplay {
         ))
     }
 
+    /// worker から届いた event をまとめて取り出す。
+    ///
+    /// frame/status は queue 内で最新値へ畳み込まれるため、呼び出し側が遅れても
+    /// 古い frame が積み上がらない。
     pub fn drain_events(&mut self) -> Vec<EvdiEvent> {
         self.events.drain()
     }
@@ -269,6 +291,11 @@ impl Drop for EvdiDisplay {
     }
 }
 
+/// EVDI framebuffer から取得した 1 frame。
+///
+/// pixel は egui preview と GStreamer appsrc の両方で扱いやすい RGBA 8bit に正規化する。
+/// `Arc<[u8]>` にしているのは、UI snapshot と stream source 間で clone しても pixel copy を
+/// 発生させないため。
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub size: [usize; 2],
@@ -276,6 +303,7 @@ pub struct CapturedFrame {
     pub captured_at: Instant,
 }
 
+/// EVDI worker からアプリ状態管理へ渡す event。
 #[derive(Debug)]
 pub enum EvdiEvent {
     Status(String),
@@ -284,6 +312,10 @@ pub enum EvdiEvent {
     Stopped,
 }
 
+/// worker thread と dispatcher thread の間に置く小さな event queue。
+///
+/// frame と status は最新値だけあればよいので、push 時に同種の古い event を削除する。
+/// error/stopped は状態遷移に必要なため間引かない。
 #[derive(Clone, Default)]
 struct EventQueue {
     inner: Arc<Mutex<VecDeque<EvdiEvent>>>,
@@ -360,6 +392,8 @@ fn run_frame_worker(
     stop_flag: Arc<AtomicBool>,
     repaint_ctx: Option<egui::Context>,
 ) -> Result<(), String> {
+    // libevdi の callback は `evdi_handle_events` の呼び出し中に同じ worker thread で
+    // 実行される。`event_state` はその一時的な callback state としてのみ使う。
     let handle = handle.0;
     let event_fd = unsafe { evdi_get_event_ready(handle) };
     if event_fd < 0 {
@@ -526,6 +560,8 @@ fn grab_and_send_frame(
     event_state: &WorkerEventState,
     sender: &EventQueue,
 ) -> GrabOutcome {
+    // EVDI が書き込む buffer は `RegisteredBuffer` が所有する BGRA/XRGB 系の生 pixel。
+    // downstream は RGBA 前提なので、dirty rect があったときだけ全体を RGBA へ変換する。
     let mut rect_count = buffer.rects.len() as c_int;
     unsafe {
         evdi_grab_pixels(handle, buffer.rects.as_mut_ptr(), &mut rect_count);
@@ -557,6 +593,8 @@ fn send_cached_frame_with_cursor(
     event_state: &WorkerEventState,
     sender: &EventQueue,
 ) -> bool {
+    // カーソル移動だけの event では framebuffer 本体は更新されないため、
+    // 直近の base frame に cursor image を合成した frame を送る。
     if buffer.base_rgba.is_empty() {
         return false;
     }
@@ -581,6 +619,8 @@ fn compose_cursor(
     base_size: [usize; 2],
     event_state: &WorkerEventState,
 ) -> Option<Vec<u8>> {
+    // EVDI cursor の位置は hot spot 基準なので、描画原点は hot spot 分だけ戻す。
+    // alpha は straight alpha として扱い、RGB だけを合成して出力 alpha は不透明にする。
     let cursor = event_state.cursor.as_ref()?;
     let position = event_state.cursor_position?;
     if !cursor.enabled {
@@ -627,6 +667,8 @@ fn compose_cursor(
 }
 
 fn convert_to_rgba(source: &[u8], pixel_format: u32) -> Vec<u8> {
+    // EVDI/DRM の 32bpp format は byte order が複数あり得る。
+    // appsrc と egui preview は RGBA に統一し、XRGB 系は alpha を 255 として扱う。
     let mut rgba = Vec::with_capacity(source.len());
     // SAFETY: capacity は source.len() 分確保済みで、下の loop は
     // chunks_exact(4) ごとに必ず 4 bytes 書き込む。EVDI buffer は 32bpp 前提で
@@ -674,6 +716,10 @@ fn convert_to_rgba(source: &[u8], pixel_format: u32) -> Vec<u8> {
     rgba
 }
 
+/// libevdi に登録する capture buffer。
+///
+/// `pixels` と `rects` の pointer を C 側へ渡すため、登録後に Vec を resize しない。
+/// `base_rgba` は cursor 合成の土台として保持する直近 framebuffer。
 struct RegisteredBuffer {
     id: i32,
     width: usize,
@@ -878,6 +924,8 @@ pub fn probe() -> Result<String, String> {
 }
 
 fn ensure_module_loaded() -> Result<(), String> {
+    // この実験では GNOME/Wayland 上で安定していた initial_device_count=1 を前提にする。
+    // visible monitor の lifecycle は module unload ではなく EVDI handle close で制御する。
     if Path::new("/sys/module/evdi").exists() && find_available_device().is_some() {
         return Ok(());
     }
@@ -906,6 +954,8 @@ fn wait_for_available_device() -> Option<i32> {
 }
 
 fn read_edid() -> Result<Vec<u8>, String> {
+    // EVDI は connect 時に EDID を要求する。専用 EDID はまだ持たず、
+    // ホスト上の既存 connector から読める EDID を流用する。
     let entries = fs::read_dir("/sys/class/drm")
         .map_err(|error| format!("EDID 探索に失敗しました: {error}"))?;
     for entry in entries.flatten() {

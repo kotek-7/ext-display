@@ -1,3 +1,9 @@
+//! 仮想ディスプレイのアプリ側状態管理。
+//!
+//! EVDI worker は別 thread で framebuffer を取得し、この module の dispatcher が
+//! worker event を drain して UI preview 用 snapshot と配信用 latest frame に反映する。
+//! 配信は egui の repaint に依存させず、`frame_source` から直接最新 frame を読む。
+
 use crate::evdi::{self, CapturedFrame, EvdiDisplay, EvdiEvent};
 use eframe::egui;
 use std::sync::{
@@ -9,6 +15,7 @@ use std::time::{Duration, Instant};
 
 const PREVIEW_MAX_SIDE: usize = 1280;
 
+/// UI と配信制御で扱う仮想ディスプレイの大まかな状態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayState {
     Stopped,
@@ -37,6 +44,11 @@ impl DisplayState {
     }
 }
 
+/// OS に提示する仮想ディスプレイの設定。
+///
+/// `width` / `height` / `refresh_rate` は EVDI の初期 buffer と
+/// GStreamer pipeline の初期 caps に使う。実際の compositor 側 mode change が
+/// 通知された場合は EVDI worker が capture buffer を作り直す。
 #[derive(Clone, Debug)]
 pub struct VirtualDisplayConfig {
     pub width: u32,
@@ -58,6 +70,10 @@ impl Default for VirtualDisplayConfig {
     }
 }
 
+/// EVDI 表示、preview texture、配信用 latest frame をまとめて管理する facade。
+///
+/// UI thread から直接 EVDI handle を触らない。`EvdiDisplay` は worker thread を持ち、
+/// `VirtualDisplayTest` は dispatcher thread 経由で状態を同期する。
 pub struct VirtualDisplayTest {
     pub state: DisplayState,
     pub config: VirtualDisplayConfig,
@@ -75,6 +91,10 @@ pub struct VirtualDisplayTest {
     state_changed_at: Instant,
 }
 
+/// dispatcher が UI thread へ渡す軽量 snapshot。
+///
+/// `egui::TextureHandle` は UI thread 側の所有物なのでここには持たせず、
+/// captured frame だけを渡して `sync_from_shared` で texture を更新する。
 #[derive(Clone, Debug)]
 struct DisplaySnapshot {
     state: DisplayState,
@@ -123,6 +143,10 @@ impl Default for VirtualDisplayTest {
 }
 
 impl VirtualDisplayTest {
+    /// EVDI device を接続し、event dispatcher を起動する。
+    ///
+    /// 成功すると OS からは外部モニタが接続されたように見える。停止時は
+    /// `stop` または `Drop` により EVDI handle を閉じ、仮想モニタを切断する。
     pub fn start(&mut self, ctx: &egui::Context) {
         if self.config.width < 640 || self.config.height < 360 {
             self.fail("解像度は 640x360 以上にしてください".to_owned());
@@ -158,6 +182,10 @@ impl VirtualDisplayTest {
         }
     }
 
+    /// EVDI display と dispatcher を停止する。
+    ///
+    /// module unload は行わない。仮想モニタの可視状態は EVDI handle の close と
+    /// `evdi_disconnect` で制御する。
     pub fn stop(&mut self) {
         self.stop_dispatcher();
         if let Ok(mut slot) = self.display.lock() {
@@ -177,6 +205,7 @@ impl VirtualDisplayTest {
         log::info!("{}", self.status_message);
     }
 
+    /// EVDI module と利用可能な card node の状態を確認する。
     pub fn probe_display(&mut self) {
         self.status_message = match evdi::probe() {
             Ok(message) => {
@@ -190,6 +219,9 @@ impl VirtualDisplayTest {
         };
     }
 
+    /// UI tick ごとに background dispatcher の snapshot を取り込み、preview を更新する。
+    ///
+    /// capture と streaming の進行はここに依存しない。ここでは UI 表示と repaint 要求だけを扱う。
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.sync_from_shared(ctx);
 
@@ -212,6 +244,10 @@ impl VirtualDisplayTest {
         self.texture.as_ref()
     }
 
+    /// WebRTC push worker が読む latest frame source を返す。
+    ///
+    /// `Arc<Mutex<Option<CapturedFrame>>>` には常に最新 frame だけを保持する。
+    /// 古い frame を queue しないことで、配信遅延が積み上がらないようにする。
     pub fn frame_source_handle(&self) -> Arc<Mutex<Option<CapturedFrame>>> {
         Arc::clone(&self.frame_source)
     }
@@ -309,6 +345,9 @@ fn run_display_dispatcher(
     stop_flag: Arc<AtomicBool>,
     repaint_ctx: egui::Context,
 ) {
+    // EVDI worker の event queue は最新 frame 優先で間引かれる。
+    // dispatcher も UI repaint の有無に関係なく一定周期で drain し、
+    // stream worker が読む `frame_source` を更新し続ける。
     while !stop_flag.load(Ordering::Relaxed) {
         let now = Instant::now();
         let mut changed = false;

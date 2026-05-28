@@ -1,3 +1,13 @@
+//! browser 向け WebRTC 配信。
+//!
+//! EVDI capture で得た最新 RGBA frame を background push worker が 30fps で
+//! GStreamer `appsrc` へ投入し、VP8/RTP を `webrtcbin` へ渡す。
+//! signaling は同一プロセス内の Axum HTTP/WebSocket server で行い、ブラウザには
+//! 最小限の HTML client を返す。
+//!
+//! stream worker は queue を持たず、`display::VirtualDisplayTest` が公開する latest frame を
+//! 毎 tick 読む。これにより browser 側が遅れても古い frame が蓄積しない。
+
 use crate::display::VirtualDisplayConfig;
 use crate::evdi::CapturedFrame;
 use axum::Router;
@@ -30,6 +40,7 @@ const DEFAULT_BITRATE: u32 = 20_000_000;
 const VIDEO_PAYLOAD_TYPE: i32 = 120;
 const MAX_STREAM_FPS: u32 = 30;
 
+/// browser 配信の状態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StreamMode {
     #[default]
@@ -37,6 +48,10 @@ pub enum StreamMode {
     Full,
 }
 
+/// WebRTC 配信 session、push worker、signaling server をまとめて制御する。
+///
+/// `start` は GStreamer pipeline と HTTP/WebSocket server を起動し、`stop` は push worker、
+/// server、pipeline の順に `Drop` 経路で停止する。frame source は `set_source` で外から渡す。
 #[derive(Default)]
 pub struct StreamController {
     mode: StreamMode,
@@ -48,6 +63,10 @@ pub struct StreamController {
 }
 
 impl StreamController {
+    /// WebRTC 配信を開始する。
+    ///
+    /// 実際の映像 push は `StreamPushWorker` が担う。ブラウザ接続時の SDP/ICE signaling は
+    /// `ServerHandle` が提供する `/ws` で処理する。
     pub fn start(&mut self, config: &VirtualDisplayConfig) {
         if self.is_full_running() {
             return;
@@ -69,10 +88,16 @@ impl StreamController {
         }
     }
 
+    /// push worker が読む latest frame source を設定する。
+    ///
+    /// source は毎 frame clone されるが、pixel 本体は `CapturedFrame` 内の `Arc<[u8]>` を共有する。
     pub fn set_source(&mut self, source_frame: Option<Arc<Mutex<Option<CapturedFrame>>>>) {
         self.source_frame = source_frame;
     }
 
+    /// 配信を停止する。
+    ///
+    /// `push_worker` と `server` は Option を落とすことで、それぞれの `Drop` が join/shutdown を行う。
     pub fn stop(&mut self) {
         self.mode = StreamMode::Disabled;
         self.push_worker = None;
@@ -185,6 +210,8 @@ fn run_stream_push_worker(
     source_frame: Option<Arc<Mutex<Option<CapturedFrame>>>>,
     stop_flag: Arc<AtomicBool>,
 ) {
+    // UI repaint とは独立した固定周期で latest frame を appsrc へ送る。
+    // 同じ frame を再送することは許容し、画面更新がない状態でも WebRTC の映像 clock を進める。
     let frame_interval = Duration::from_secs_f32(1.0 / MAX_STREAM_FPS as f32);
     while !stop_flag.load(Ordering::Relaxed) {
         let tick_started_at = Instant::now();
@@ -205,6 +232,10 @@ fn run_stream_push_worker(
     }
 }
 
+/// 1 browser peer に対する GStreamer/WebRTC pipeline。
+///
+/// pipeline は `appsrc -> videoconvert -> vp8enc -> rtpvp8pay -> webrtcbin`。
+/// browser が再接続したときは `reset_peer` で `webrtcbin` を含む pipeline を作り直す。
 struct GstSession {
     config: VirtualDisplayConfig,
     pipeline: gst::Pipeline,
@@ -324,6 +355,8 @@ impl GstSession {
     }
 
     fn push_frame(&mut self, frame: &CapturedFrame) -> Result<(), String> {
+        // appsrc の caps は frame size 固定なので、最初の frame で実サイズが違う場合だけ
+        // pipeline を作り直す。配信中の動的 resize は未対応として明示的にエラーにする。
         if frame.size != self.frame_size {
             if self.frame_index == 0 {
                 log::info!(
@@ -465,6 +498,8 @@ fn install_ice_handler(
 }
 
 fn encoder_bin_description(source_width: u32, source_height: u32, fps: u32) -> String {
+    // latency を増やさないため、appsrc/queue は downstream leaky にして古い frame を捨てる。
+    // VP8 は software encoder だが、deadline/cpu-used/lag-in-frames を低遅延寄りに固定する。
     format!(
         "appsrc name=framesrc is-live=true block=false format=time do-timestamp=false \
          max-buffers=1 max-time=0 max-bytes=0 min-latency=0 max-latency=0 leaky-type=downstream \
@@ -478,6 +513,10 @@ fn encoder_bin_description(source_width: u32, source_height: u32, fps: u32) -> S
     )
 }
 
+/// Axum HTTP/WebSocket server の lifetime 管理。
+///
+/// port 8787 を優先し、使用中なら OS の自動割当 port へ fallback する。
+/// `Drop` で graceful shutdown を送って server thread を join する。
 struct ServerHandle {
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
@@ -601,6 +640,8 @@ async fn websocket(ws: WebSocketUpgrade, State(state): State<ServerState>) -> im
 }
 
 async fn handle_socket(socket: WebSocket, state: ServerState) {
+    // 現状は 1 つの GstSession を共有し、browser 接続ごとに peer を作り直す。
+    // 複数 browser の同時視聴は client count 表示上は可能だが、media peer は最後の接続が勝つ。
     state.clients.fetch_add(1, Ordering::Relaxed);
     let (mut sender, mut receiver) = socket.split();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<SignalMessage>();

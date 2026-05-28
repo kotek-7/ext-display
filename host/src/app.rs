@@ -1,3 +1,9 @@
+//! egui/eframe の UI 層。
+//!
+//! UI は仮想ディスプレイの開始/停止、WebRTC 配信の開始/停止、状態表示だけを担当する。
+//! capture と stream push は background thread で進むため、ウィンドウが隠れて repaint が減っても
+//! 配信が止まらない構成にしている。
+
 use crate::display::{DisplayState, VirtualDisplayTest};
 use crate::preview::draw_display_output;
 use crate::stream::StreamController;
@@ -6,6 +12,11 @@ use std::time::Duration;
 
 const STREAM_TARGET_FPS: u32 = 30;
 
+/// アプリ全体の UI state。
+///
+/// `VirtualDisplayTest` が EVDI capture と preview を、`StreamController` が browser 配信を持つ。
+/// どちらも `Drop` で停止処理を行うが、アプリ終了時の順序を明確にするため `HostApp::drop` でも
+/// 明示的に stop する。
 #[derive(Default)]
 pub struct HostApp {
     test: VirtualDisplayTest,

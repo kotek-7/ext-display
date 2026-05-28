@@ -1,5 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![expect(rustdoc::missing_crate_level_docs)]
+//! Ext Display Host.
+//!
+//! Linux の EVDI 仮想出力を作成し、その framebuffer を取得して egui で
+//! プレビューしながら、WebRTC でブラウザへ配信するホストアプリ。
+//! EVDI handle の lifetime が OS 上の仮想モニタの接続状態を決めるため、
+//! capture と cleanup は各 worker の `Drop` 経路に集約している。
 
 mod app;
 mod display;
