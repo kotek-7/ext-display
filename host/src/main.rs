@@ -7,6 +7,7 @@
 //! capture と cleanup は各 worker の `Drop` 経路に集約している。
 
 mod app;
+mod control;
 mod display;
 mod evdi;
 mod fonts;

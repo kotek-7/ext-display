@@ -4,6 +4,7 @@
 //! capture と stream push は background thread で進むため、ウィンドウが隠れて repaint が減っても
 //! 配信が止まらない構成にしている。
 
+use crate::control::{ControlCommand, ControlEndpoint, ControlStatus};
 use crate::display::{DisplayState, VirtualDisplayTest};
 use crate::preview::draw_display_output;
 use crate::stream::StreamController;
@@ -21,11 +22,15 @@ const STREAM_TARGET_FPS: u32 = 30;
 pub struct HostApp {
     test: VirtualDisplayTest,
     stream: StreamController,
+    control: Option<ControlEndpoint>,
+    control_checked: bool,
 }
 
 impl eframe::App for HostApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.ensure_control(&ctx);
+        self.handle_control_commands(&ctx);
         self.test.tick(&ctx);
         self.stream
             .set_source(Some(self.test.frame_source_handle()));
@@ -39,6 +44,7 @@ impl eframe::App for HostApp {
         {
             self.stream.stop();
         }
+        self.update_control_status();
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.horizontal(|ui| {
@@ -70,6 +76,80 @@ impl eframe::App for HostApp {
                     },
                 );
             });
+        });
+    }
+}
+
+impl HostApp {
+    fn ensure_control(&mut self, ctx: &egui::Context) {
+        if self.control_checked {
+            return;
+        }
+        self.control_checked = true;
+        self.control = ControlEndpoint::start(ctx.clone());
+        if let Some(control) = &self.control {
+            log::info!("control API ready: {}", control.url());
+        }
+    }
+
+    fn handle_control_commands(&mut self, ctx: &egui::Context) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        while let Some(command) = control.try_recv() {
+            match command {
+                ControlCommand::DisplayStart => {
+                    if matches!(
+                        self.test.state,
+                        DisplayState::Stopped | DisplayState::Failed
+                    ) {
+                        self.test.start(ctx);
+                    }
+                }
+                ControlCommand::DisplayStop => {
+                    self.stream.stop();
+                    self.test.stop();
+                }
+                ControlCommand::StreamStart => {
+                    if matches!(
+                        self.test.state,
+                        DisplayState::Starting | DisplayState::Running
+                    ) && !self.stream.is_active()
+                    {
+                        self.stream.start(&self.test.config);
+                    }
+                }
+                ControlCommand::StreamStop => {
+                    self.stream.stop();
+                }
+                ControlCommand::Shutdown => {
+                    self.stream.stop();
+                    if matches!(
+                        self.test.state,
+                        DisplayState::Starting | DisplayState::Running | DisplayState::Failed
+                    ) {
+                        self.test.stop();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn update_control_status(&self) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        control.update_status(ControlStatus {
+            display_state: self.test.state.label().to_owned(),
+            display_status: self.test.status_message.clone(),
+            capture_status: self.test.capture_status.clone(),
+            display_error: self.test.last_error.clone(),
+            stream_active: self.stream.is_active(),
+            stream_status: self.stream.status(),
+            stream_url: self.stream.url(),
+            stream_error: self.stream.last_error().map(ToOwned::to_owned),
+            frame_size: self.test.frame_size(),
         });
     }
 }
