@@ -108,25 +108,22 @@ impl HostApp {
             }
             PipelineStage::HandoffOnly => {
                 self.stream.set_source(None);
-                if self.stream.mode() != StreamMode::HandoffOnly {
+                if self.stream.is_active() && self.stream.mode() != StreamMode::HandoffOnly {
                     self.stream.stop();
-                    self.stream.start_handoff();
                 }
             }
             PipelineStage::EncodeOnly => {
                 self.stream
                     .set_source(Some(self.test.frame_source_handle()));
-                if self.stream.mode() != StreamMode::EncodeOnly {
+                if self.stream.is_active() && self.stream.mode() != StreamMode::EncodeOnly {
                     self.stream.stop();
-                    self.stream.start_encode_only(&self.test.config);
                 }
             }
             PipelineStage::WebRtcOnly => {
                 self.stream
                     .set_source(Some(self.test.frame_source_handle()));
-                if self.stream.mode() != StreamMode::Full {
+                if self.stream.is_active() && self.stream.mode() != StreamMode::Full {
                     self.stream.stop();
-                    self.stream.start(&self.test.config);
                 }
             }
         }
