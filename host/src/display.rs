@@ -1,6 +1,5 @@
 use crate::evdi::{self, CapturedFrame, EvdiDisplay, EvdiEvent};
 use eframe::egui;
-use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -65,7 +64,6 @@ pub struct VirtualDisplayTest {
     pub last_error: Option<String>,
     pub status_message: String,
     pub capture_status: String,
-    pub capture_metrics: CaptureMetrics,
     display: Arc<Mutex<Option<EvdiDisplay>>>,
     shared: Arc<Mutex<DisplaySnapshot>>,
     frame_source: Arc<Mutex<Option<CapturedFrame>>>,
@@ -73,20 +71,8 @@ pub struct VirtualDisplayTest {
     dispatcher: Option<JoinHandle<()>>,
     current_frame: Option<CapturedFrame>,
     texture: Option<egui::TextureHandle>,
-    frame_times: VecDeque<Instant>,
     started_at: Option<Instant>,
     state_changed_at: Instant,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CaptureMetrics {
-    pub total_frames: u64,
-    pub dropped_frames: u64,
-    pub fps: f32,
-    pub request_latency: Duration,
-    pub grab_duration: Duration,
-    pub convert_duration: Duration,
-    pub ui_latency: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -95,11 +81,9 @@ struct DisplaySnapshot {
     last_error: Option<String>,
     status_message: String,
     capture_status: String,
-    capture_metrics: CaptureMetrics,
     current_frame: Option<CapturedFrame>,
     started_at: Option<Instant>,
     state_changed_at: Option<Instant>,
-    frame_times: VecDeque<Instant>,
 }
 
 impl Default for DisplaySnapshot {
@@ -109,11 +93,9 @@ impl Default for DisplaySnapshot {
             last_error: None,
             status_message: "未接続".to_owned(),
             capture_status: "未開始".to_owned(),
-            capture_metrics: CaptureMetrics::default(),
             current_frame: None,
             started_at: None,
             state_changed_at: None,
-            frame_times: VecDeque::new(),
         }
     }
 }
@@ -127,7 +109,6 @@ impl Default for VirtualDisplayTest {
             last_error: None,
             status_message: "未接続".to_owned(),
             capture_status: "未開始".to_owned(),
-            capture_metrics: CaptureMetrics::default(),
             display: Arc::new(Mutex::new(None)),
             shared: Arc::new(Mutex::new(DisplaySnapshot::default())),
             frame_source: Arc::new(Mutex::new(None)),
@@ -135,7 +116,6 @@ impl Default for VirtualDisplayTest {
             dispatcher: None,
             current_frame: None,
             texture: None,
-            frame_times: VecDeque::new(),
             started_at: None,
             state_changed_at: now,
         }
@@ -169,7 +149,6 @@ impl VirtualDisplayTest {
                 }
                 self.texture = None;
                 self.current_frame = None;
-                self.frame_times.clear();
                 self.spawn_dispatcher(ctx.clone());
             }
             Err(message) => {
@@ -187,25 +166,15 @@ impl VirtualDisplayTest {
         self.state = DisplayState::Stopped;
         self.status_message = "EVDI display を切断しました".to_owned();
         self.capture_status = "停止中".to_owned();
-        self.capture_metrics = CaptureMetrics::default();
         self.current_frame = None;
         self.texture = None;
         if let Ok(mut frame_source) = self.frame_source.lock() {
             *frame_source = None;
         }
         self.started_at = None;
-        self.frame_times.clear();
         self.state_changed_at = Instant::now();
         self.last_error = None;
         log::info!("{}", self.status_message);
-    }
-
-    pub fn reset_stats(&mut self) {
-        self.started_at = if self.state == DisplayState::Running {
-            Some(Instant::now())
-        } else {
-            None
-        };
     }
 
     pub fn probe_display(&mut self) {
@@ -243,10 +212,6 @@ impl VirtualDisplayTest {
         self.texture.as_ref()
     }
 
-    pub fn current_frame(&self) -> Option<&CapturedFrame> {
-        self.current_frame.as_ref()
-    }
-
     pub fn frame_source_handle(&self) -> Arc<Mutex<Option<CapturedFrame>>> {
         Arc::clone(&self.frame_source)
     }
@@ -265,7 +230,6 @@ impl VirtualDisplayTest {
         self.last_error = snapshot.last_error;
         self.status_message = snapshot.status_message;
         self.capture_status = snapshot.capture_status;
-        self.capture_metrics = snapshot.capture_metrics;
         self.started_at = snapshot.started_at;
         self.state_changed_at = snapshot.state_changed_at.unwrap_or_else(Instant::now);
 
@@ -349,7 +313,6 @@ fn run_display_dispatcher(
         let now = Instant::now();
         let mut changed = false;
         let mut latest_frame = None;
-        let mut frame_event_count = 0_u64;
 
         if let Ok(mut slot) = display.lock() {
             if let Some(display) = slot.as_mut() {
@@ -362,7 +325,6 @@ fn run_display_dispatcher(
                             changed = true;
                         }
                         EvdiEvent::Frame(frame) => {
-                            frame_event_count += 1;
                             latest_frame = Some(frame);
                             changed = true;
                         }
@@ -403,11 +365,6 @@ fn run_display_dispatcher(
             }
 
             if let Some(frame) = latest_frame {
-                record_shared_frame_metrics(
-                    &mut snapshot,
-                    &frame,
-                    frame_event_count.saturating_sub(1),
-                );
                 snapshot.current_frame = Some(frame);
                 if let Ok(mut source) = frame_source.lock() {
                     *source = snapshot.current_frame.clone();
@@ -422,31 +379,6 @@ fn run_display_dispatcher(
 
         thread::sleep(Duration::from_millis(16));
     }
-}
-
-fn record_shared_frame_metrics(
-    snapshot: &mut DisplaySnapshot,
-    frame: &CapturedFrame,
-    dropped_frames: u64,
-) {
-    let now = Instant::now();
-    snapshot.capture_metrics.total_frames += 1;
-    snapshot.capture_metrics.dropped_frames += dropped_frames;
-    snapshot.capture_metrics.request_latency = frame.request_latency;
-    snapshot.capture_metrics.grab_duration = frame.grab_duration;
-    snapshot.capture_metrics.convert_duration = frame.convert_duration;
-    snapshot.capture_metrics.ui_latency = now.duration_since(frame.captured_at);
-
-    snapshot.frame_times.push_back(now);
-    let window = Duration::from_secs(1);
-    while snapshot
-        .frame_times
-        .front()
-        .is_some_and(|frame_at| now.duration_since(*frame_at) > window)
-    {
-        snapshot.frame_times.pop_front();
-    }
-    snapshot.capture_metrics.fps = snapshot.frame_times.len() as f32 / window.as_secs_f32();
 }
 
 fn preview_dimensions(size: [usize; 2], max_side: usize) -> [usize; 2] {

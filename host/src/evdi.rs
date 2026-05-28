@@ -274,9 +274,6 @@ pub struct CapturedFrame {
     pub size: [usize; 2],
     pub rgba: Arc<[u8]>,
     pub captured_at: Instant,
-    pub request_latency: Duration,
-    pub grab_duration: Duration,
-    pub convert_duration: Duration,
 }
 
 #[derive(Debug)]
@@ -382,9 +379,7 @@ fn run_frame_worker(
     };
     let mut registered: Option<RegisteredBuffer> = None;
     let mut update_requested = false;
-    let mut update_requested_at: Option<Instant> = None;
     let mut last_format = DRM_FORMAT_XRGB8888;
-    let mut metrics = WorkerMetrics::default();
 
     send_event(
         &sender,
@@ -408,7 +403,6 @@ fn run_frame_worker(
                     registered = Some(RegisteredBuffer::new(handle, BUFFER_ID, width, height)?);
                 }
                 update_requested = false;
-                update_requested_at = None;
                 send_event(
                     &sender,
                     EvdiEvent::Status(format!(
@@ -439,22 +433,10 @@ fn run_frame_worker(
         }
 
         if event_state.take_update_ready() {
-            metrics.update_ready_events += 1;
             update_requested = false;
-            let request_latency = update_requested_at
-                .take()
-                .map(|requested_at| requested_at.elapsed())
-                .unwrap_or_default();
             if let Some(buffer) = registered.as_mut() {
-                let outcome = grab_and_send_frame(
-                    handle,
-                    buffer,
-                    last_format,
-                    request_latency,
-                    &event_state,
-                    &sender,
-                );
-                metrics.record_grab(outcome);
+                let outcome =
+                    grab_and_send_frame(handle, buffer, last_format, &event_state, &sender);
                 if outcome.sent_frame {
                     request_repaint(&repaint_ctx);
                 }
@@ -462,30 +444,18 @@ fn run_frame_worker(
         }
 
         if !update_requested {
-            let requested_at = Instant::now();
             let ready_now = unsafe { evdi_request_update(handle, BUFFER_ID) };
-            metrics.update_requests += 1;
             if ready_now {
-                metrics.ready_now += 1;
                 if let Some(buffer) = registered.as_mut() {
-                    let outcome = grab_and_send_frame(
-                        handle,
-                        buffer,
-                        last_format,
-                        requested_at.elapsed(),
-                        &event_state,
-                        &sender,
-                    );
-                    metrics.record_grab(outcome);
+                    let outcome =
+                        grab_and_send_frame(handle, buffer, last_format, &event_state, &sender);
                     if outcome.sent_frame {
                         request_repaint(&repaint_ctx);
                     }
                 }
-                metrics.log_if_due(&event_state);
                 continue;
             }
             update_requested = true;
-            update_requested_at = Some(requested_at);
         }
 
         if poll_event_fd(event_fd, 16)? {
@@ -496,13 +466,10 @@ fn run_frame_worker(
         if event_state.take_cursor_changed() {
             if let Some(buffer) = registered.as_mut() {
                 if send_cached_frame_with_cursor(buffer, &event_state, &sender) {
-                    metrics.record_cursor_frame();
                     request_repaint(&repaint_ctx);
                 }
             }
         }
-
-        metrics.log_if_due(&event_state);
     }
 
     if registered.is_some() {
@@ -556,25 +523,18 @@ fn grab_and_send_frame(
     handle: EvdiHandle,
     buffer: &mut RegisteredBuffer,
     pixel_format: u32,
-    request_latency: Duration,
     event_state: &WorkerEventState,
     sender: &EventQueue,
 ) -> GrabOutcome {
     let mut rect_count = buffer.rects.len() as c_int;
-    let grab_started_at = Instant::now();
     unsafe {
         evdi_grab_pixels(handle, buffer.rects.as_mut_ptr(), &mut rect_count);
     }
     let captured_at = Instant::now();
-    let grab_duration = captured_at.duration_since(grab_started_at);
     if rect_count <= 0 {
-        return GrabOutcome {
-            sent_frame: false,
-            rect_count,
-        };
+        return GrabOutcome { sent_frame: false };
     }
 
-    let convert_started_at = Instant::now();
     buffer.base_rgba = convert_to_rgba(&buffer.pixels, pixel_format);
     let rgba = compose_cursor(
         &buffer.base_rgba,
@@ -587,15 +547,9 @@ fn grab_and_send_frame(
         size: [buffer.width, buffer.height],
         rgba,
         captured_at,
-        request_latency,
-        grab_duration,
-        convert_duration: convert_started_at.elapsed(),
     };
     send_frame_event(sender, frame);
-    GrabOutcome {
-        sent_frame: true,
-        rect_count,
-    }
+    GrabOutcome { sent_frame: true }
 }
 
 fn send_cached_frame_with_cursor(
@@ -617,9 +571,6 @@ fn send_cached_frame_with_cursor(
         size: [buffer.width, buffer.height],
         rgba: Arc::from(rgba.into_boxed_slice()),
         captured_at: Instant::now(),
-        request_latency: Duration::ZERO,
-        grab_duration: Duration::ZERO,
-        convert_duration: Duration::ZERO,
     };
     send_frame_event(sender, frame);
     true
@@ -897,88 +848,6 @@ fn copy_cursor_image(cursor: EvdiCursorSet) -> Option<CursorImage> {
 #[derive(Clone, Copy, Debug, Default)]
 struct GrabOutcome {
     sent_frame: bool,
-    rect_count: c_int,
-}
-
-struct WorkerMetrics {
-    started_at: Instant,
-    last_log_at: Instant,
-    update_requests: u64,
-    ready_now: u64,
-    update_ready_events: u64,
-    grabs: u64,
-    empty_grabs: u64,
-    frames_sent: u64,
-    cursor_frames_sent: u64,
-    last_rect_count: c_int,
-    last_frame_at: Option<Instant>,
-}
-
-impl Default for WorkerMetrics {
-    fn default() -> Self {
-        let now = Instant::now();
-        Self {
-            started_at: now,
-            last_log_at: now,
-            update_requests: 0,
-            ready_now: 0,
-            update_ready_events: 0,
-            grabs: 0,
-            empty_grabs: 0,
-            frames_sent: 0,
-            cursor_frames_sent: 0,
-            last_rect_count: 0,
-            last_frame_at: None,
-        }
-    }
-}
-
-impl WorkerMetrics {
-    fn record_grab(&mut self, outcome: GrabOutcome) {
-        self.grabs = self.grabs.saturating_add(1);
-        self.last_rect_count = outcome.rect_count;
-        if outcome.sent_frame {
-            self.frames_sent = self.frames_sent.saturating_add(1);
-            self.last_frame_at = Some(Instant::now());
-        } else {
-            self.empty_grabs = self.empty_grabs.saturating_add(1);
-        }
-    }
-
-    fn record_cursor_frame(&mut self) {
-        self.frames_sent = self.frames_sent.saturating_add(1);
-        self.cursor_frames_sent = self.cursor_frames_sent.saturating_add(1);
-        self.last_frame_at = Some(Instant::now());
-    }
-
-    fn log_if_due(&mut self, event_state: &WorkerEventState) {
-        let now = Instant::now();
-        if now.duration_since(self.last_log_at) < Duration::from_secs(2) {
-            return;
-        }
-        self.last_log_at = now;
-        log::info!(
-            "evdi metrics: uptime={} update_requests={} ready_now={} update_ready_events={} grabs={} empty_grabs={} frames_sent={} cursor_frames={} last_rects={} last_frame_age={} cursor_sets={} cursor_moves={} cursor_enabled={} cursor_size={} cursor_pos={}",
-            format_log_duration(now.duration_since(self.started_at)),
-            self.update_requests,
-            self.ready_now,
-            self.update_ready_events,
-            self.grabs,
-            self.empty_grabs,
-            self.frames_sent,
-            self.cursor_frames_sent,
-            self.last_rect_count,
-            format_optional_log_duration(
-                self.last_frame_at
-                    .map(|frame_at| now.duration_since(frame_at))
-            ),
-            event_state.cursor_sets,
-            event_state.cursor_moves,
-            format_optional_bool(event_state.cursor_enabled),
-            format_optional_u32_pair(event_state.cursor_size),
-            format_optional_i32_pair(event_state.cursor_position),
-        );
-    }
 }
 
 fn event_state(user_data: *mut c_void) -> Option<&'static mut WorkerEventState> {
@@ -989,34 +858,6 @@ fn event_state(user_data: *mut c_void) -> Option<&'static mut WorkerEventState> 
     // libevdi は evdi_handle_events 呼び出し中に同じ worker thread で callback を呼ぶため、
     // この参照は callback 処理中だけ有効な一時参照として扱う。
     Some(unsafe { &mut *user_data.cast::<WorkerEventState>() })
-}
-
-fn format_log_duration(duration: Duration) -> String {
-    format!("{:.1}ms", duration.as_secs_f64() * 1000.0)
-}
-
-fn format_optional_log_duration(duration: Option<Duration>) -> String {
-    duration
-        .map(format_log_duration)
-        .unwrap_or_else(|| "none".to_owned())
-}
-
-fn format_optional_bool(value: Option<bool>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "none".to_owned())
-}
-
-fn format_optional_u32_pair(value: Option<[u32; 2]>) -> String {
-    value
-        .map(|[x, y]| format!("{x}x{y}"))
-        .unwrap_or_else(|| "none".to_owned())
-}
-
-fn format_optional_i32_pair(value: Option<[i32; 2]>) -> String {
-    value
-        .map(|[x, y]| format!("{x},{y}"))
-        .unwrap_or_else(|| "none".to_owned())
 }
 
 pub fn probe() -> Result<String, String> {

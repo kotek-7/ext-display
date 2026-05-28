@@ -34,8 +34,6 @@ const MAX_STREAM_FPS: u32 = 30;
 pub enum StreamMode {
     #[default]
     Disabled,
-    HandoffOnly,
-    EncodeOnly,
     Full,
 }
 
@@ -47,14 +45,6 @@ pub struct StreamController {
     push_worker: Option<StreamPushWorker>,
     server: Option<ServerHandle>,
     last_error: Option<String>,
-    handoff_metrics: HandoffMetrics,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HandoffMetrics {
-    pub received_frames: u64,
-    pub received_fps: f32,
-    pub last_received_at: Option<Instant>,
 }
 
 impl StreamController {
@@ -79,36 +69,6 @@ impl StreamController {
         }
     }
 
-    pub fn start_encode_only(&mut self, config: &VirtualDisplayConfig) {
-        if matches!(self.mode, StreamMode::EncodeOnly | StreamMode::Full) {
-            return;
-        }
-
-        match self.try_start_encode_only(config) {
-            Ok((session, push_worker)) => {
-                self.last_error = None;
-                self.mode = StreamMode::EncodeOnly;
-                self.push_worker = Some(push_worker);
-                self.session = Some(session);
-                self.server = None;
-            }
-            Err(message) => {
-                log::error!("{message}");
-                self.last_error = Some(message);
-                self.stop();
-            }
-        }
-    }
-
-    pub fn start_handoff(&mut self) {
-        if matches!(self.mode, StreamMode::HandoffOnly | StreamMode::Full) {
-            return;
-        }
-        self.last_error = None;
-        self.mode = StreamMode::HandoffOnly;
-        self.handoff_metrics = HandoffMetrics::default();
-    }
-
     pub fn set_source(&mut self, source_frame: Option<Arc<Mutex<Option<CapturedFrame>>>>) {
         self.source_frame = source_frame;
     }
@@ -117,7 +77,6 @@ impl StreamController {
         self.mode = StreamMode::Disabled;
         self.push_worker = None;
         self.server = None;
-        self.handoff_metrics = HandoffMetrics::default();
         if let Some(session) = self.session.take() {
             if let Ok(mut session) = session.lock() {
                 session.stop();
@@ -125,16 +84,8 @@ impl StreamController {
         }
     }
 
-    pub fn handoff_metrics(&self) -> Option<HandoffMetrics> {
-        matches!(self.mode, StreamMode::HandoffOnly).then_some(self.handoff_metrics.clone())
-    }
-
     pub fn is_active(&self) -> bool {
         !matches!(self.mode, StreamMode::Disabled)
-    }
-
-    pub fn mode(&self) -> StreamMode {
-        self.mode
     }
 
     pub fn is_running(&self) -> bool {
@@ -148,8 +99,6 @@ impl StreamController {
     pub fn status(&self) -> String {
         match self.mode {
             StreamMode::Disabled => "未開始".to_owned(),
-            StreamMode::HandoffOnly => "手渡し中".to_owned(),
-            StreamMode::EncodeOnly => "エンコード中".to_owned(),
             StreamMode::Full => {
                 let Some(server) = &self.server else {
                     return "未開始".to_owned();
@@ -172,22 +121,16 @@ impl StreamController {
         self.last_error.as_deref()
     }
 
-    pub fn metrics(&self) -> Option<StreamMetrics> {
-        self.session
-            .as_ref()
-            .and_then(|session| session.lock().ok().map(|session| session.metrics.clone()))
-    }
-
     fn try_start(
         &mut self,
         config: &VirtualDisplayConfig,
     ) -> Result<(Arc<Mutex<GstSession>>, StreamPushWorker, ServerHandle), String> {
-        let (session, push_worker) = self.try_start_encode_only(config)?;
+        let (session, push_worker) = self.try_start_pipeline(config)?;
         let server = ServerHandle::start(Arc::clone(&session))?;
         Ok((session, push_worker, server))
     }
 
-    fn try_start_encode_only(
+    fn try_start_pipeline(
         &mut self,
         config: &VirtualDisplayConfig,
     ) -> Result<(Arc<Mutex<GstSession>>, StreamPushWorker), String> {
@@ -273,23 +216,6 @@ struct GstSession {
     frame_index: u64,
     fps: u32,
     started_at: Instant,
-    metrics: StreamMetrics,
-    frame_times: Vec<Instant>,
-    last_source_captured_at: Option<Instant>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct StreamMetrics {
-    pub pushed_frames: u64,
-    pub push_fps: f32,
-    pub frame_size: Option<[usize; 2]>,
-    pub last_pushed_at: Option<Instant>,
-    pub convert_duration: Duration,
-    pub buffer_copy_duration: Duration,
-    pub appsrc_push_duration: Duration,
-    pub total_push_duration: Duration,
-    pub rebuilt_pipelines: u64,
-    pub reused_frames: u64,
 }
 
 impl GstSession {
@@ -353,11 +279,6 @@ impl GstSession {
         let transceiver =
             webrtc_sink_pad.property::<gst_webrtc::WebRTCRTPTransceiver>("transceiver");
         transceiver.set_direction(gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
-        log::info!(
-            "webrtc sink pad {} transceiver direction {:?}",
-            webrtc_sink_pad.name(),
-            transceiver.direction()
-        );
         branch_src_pad.link(&webrtc_sink_pad).map_err(|error| {
             format!("GStreamer RTP pad を webrtcbin に接続できません: {error:?}")
         })?;
@@ -377,12 +298,6 @@ impl GstSession {
             frame_index: 0,
             fps,
             started_at: Instant::now(),
-            metrics: StreamMetrics {
-                frame_size: Some(frame_size),
-                ..Default::default()
-            },
-            frame_times: Vec::new(),
-            last_source_captured_at: None,
         })
     }
 
@@ -397,10 +312,8 @@ impl GstSession {
     fn reset_size(&mut self, frame_size: [usize; 2]) -> Result<(), String> {
         let config = self.config.clone();
         let replacement = Self::new_with_size(&config, frame_size)?;
-        let rebuilt_pipelines = self.metrics.rebuilt_pipelines.saturating_add(1);
         self.stop();
         *self = replacement;
-        self.metrics.rebuilt_pipelines = rebuilt_pipelines;
         Ok(())
     }
 
@@ -411,7 +324,6 @@ impl GstSession {
     }
 
     fn push_frame(&mut self, frame: &CapturedFrame) -> Result<(), String> {
-        let started_at = Instant::now();
         if frame.size != self.frame_size {
             if self.frame_index == 0 {
                 log::info!(
@@ -432,12 +344,8 @@ impl GstSession {
 
         let duration_ns = 1_000_000_000_u64 / self.fps as u64;
         let pts_ns = self.started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let convert_duration = Duration::ZERO;
-        let reused_frame = self.last_source_captured_at == Some(frame.captured_at);
-        self.last_source_captured_at = Some(frame.captured_at);
         let mut buffer = gst::Buffer::with_size(frame.rgba.len())
             .map_err(|error| format!("GStreamer buffer 確保に失敗しました: {error}"))?;
-        let copy_started_at = Instant::now();
         {
             let buffer = buffer
                 .get_mut()
@@ -448,52 +356,11 @@ impl GstSession {
             buffer.set_pts(gst::ClockTime::from_nseconds(pts_ns));
             buffer.set_duration(gst::ClockTime::from_nseconds(duration_ns));
         }
-        let buffer_copy_duration = copy_started_at.elapsed();
-        let push_started_at = Instant::now();
         self.appsrc
             .push_buffer(buffer)
             .map_err(|error| format!("GStreamer appsrc push に失敗しました: {error:?}"))?;
-        let appsrc_push_duration = push_started_at.elapsed();
         self.frame_index = self.frame_index.saturating_add(1);
-        self.record_push_metrics(
-            self.frame_size,
-            convert_duration,
-            buffer_copy_duration,
-            appsrc_push_duration,
-            started_at.elapsed(),
-            reused_frame,
-        );
-        if self.frame_index % 120 == 0 {
-            log::info!("stream pushed {} frames", self.frame_index);
-        }
         Ok(())
-    }
-
-    fn record_push_metrics(
-        &mut self,
-        frame_size: [usize; 2],
-        convert_duration: Duration,
-        buffer_copy_duration: Duration,
-        appsrc_push_duration: Duration,
-        total_push_duration: Duration,
-        reused_frame: bool,
-    ) {
-        let now = Instant::now();
-        self.frame_times.push(now);
-        let window = Duration::from_secs(1);
-        self.frame_times
-            .retain(|frame_at| now.duration_since(*frame_at) <= window);
-        self.metrics.pushed_frames = self.frame_index;
-        self.metrics.push_fps = self.frame_times.len() as f32 / window.as_secs_f32();
-        self.metrics.frame_size = Some(frame_size);
-        self.metrics.last_pushed_at = Some(now);
-        self.metrics.convert_duration = convert_duration;
-        self.metrics.buffer_copy_duration = buffer_copy_duration;
-        self.metrics.appsrc_push_duration = appsrc_push_duration;
-        self.metrics.total_push_duration = total_push_duration;
-        if reused_frame {
-            self.metrics.reused_frames = self.metrics.reused_frames.saturating_add(1);
-        }
     }
 
     fn handle_offer(
@@ -844,26 +711,19 @@ const INDEX_HTML: &str = r#"<!doctype html>
     body { display: grid; place-items: center; }
     video { width: 100vw; height: 100vh; object-fit: contain; background: #05070a; }
     #status { position: fixed; left: 12px; bottom: 10px; padding: 6px 8px; border-radius: 6px; background: rgba(0, 0, 0, 0.56); font-size: 13px; }
-    #metrics { position: fixed; left: 12px; top: 10px; min-width: 220px; padding: 8px 10px; border-radius: 6px; background: rgba(0, 0, 0, 0.56); font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; }
   </style>
 </head>
 <body>
   <video id="video" autoplay playsinline muted></video>
-  <div id="metrics">browser fps --.-&#10;bitrate --.- Mbps&#10;decoded 0 drop 0&#10;state --&#10;video --</div>
   <div id="status">connecting</div>
   <script>
     const status = document.getElementById("status");
-    const metrics = document.getElementById("metrics");
     const video = document.getElementById("video");
     const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
     const pc = new RTCPeerConnection();
-    let lastInbound = null;
 
     pc.addTransceiver("video", { direction: "recvonly" });
     pc.ontrack = event => {
-      console.info("webrtc track", event.track.kind, event.track.readyState, event.streams.length);
-      event.track.onunmute = () => console.info("track unmuted", event.track.readyState);
-      event.track.onmute = () => console.info("track muted", event.track.readyState);
       if (event.streams && event.streams.length > 0) {
         video.srcObject = event.streams[0];
       } else {
@@ -874,13 +734,9 @@ const INDEX_HTML: &str = r#"<!doctype html>
       status.textContent = "playing";
     };
     pc.oniceconnectionstatechange = () => {
-      console.info("ice", pc.iceConnectionState);
       if (status.textContent !== "playing") {
         status.textContent = pc.iceConnectionState;
       }
-    };
-    pc.onconnectionstatechange = () => {
-      console.info("pc", pc.connectionState);
     };
     pc.onicecandidate = event => {
       if (!event.candidate || ws.readyState !== WebSocket.OPEN) return;
@@ -900,7 +756,6 @@ const INDEX_HTML: &str = r#"<!doctype html>
     ws.onmessage = async event => {
       const message = JSON.parse(event.data);
       if (message.type === "answer") {
-        console.info("answer", message.sdp);
         await pc.setRemoteDescription({ type: "answer", sdp: message.sdp });
       } else if (message.type === "ice") {
         await pc.addIceCandidate({ candidate: message.candidate, sdpMLineIndex: message.sdp_mline_index });
@@ -908,47 +763,6 @@ const INDEX_HTML: &str = r#"<!doctype html>
         status.textContent = message.message;
       }
     };
-    setInterval(async () => {
-      const stats = await pc.getStats();
-      for (const report of stats.values()) {
-        if (report.type === "inbound-rtp" && report.kind === "video") {
-          const now = report.timestamp;
-          const decoded = report.framesDecoded ?? 0;
-          const dropped = report.framesDropped ?? 0;
-          const bytes = report.bytesReceived ?? 0;
-          let fps = 0;
-          let mbps = 0;
-          if (lastInbound) {
-            const seconds = Math.max((now - lastInbound.timestamp) / 1000, 0.001);
-            fps = (decoded - lastInbound.framesDecoded) / seconds;
-            mbps = ((bytes - lastInbound.bytesReceived) * 8) / seconds / 1_000_000;
-          }
-          lastInbound = { timestamp: now, framesDecoded: decoded, bytesReceived: bytes };
-          const width = video.videoWidth || 0;
-          const height = video.videoHeight || 0;
-          const paused = video.paused;
-          const currentTime = video.currentTime || 0;
-          metrics.textContent =
-            `browser fps ${fps.toFixed(1)}\n` +
-            `bitrate ${mbps.toFixed(2)} Mbps\n` +
-            `decoded ${decoded} drop ${dropped}\n` +
-            `state ${pc.iceConnectionState}/${pc.connectionState}\n` +
-            `video ${width}x${height} ready ${video.readyState} paused ${paused} t ${currentTime.toFixed(2)}`;
-          console.info("inbound video", {
-            packetsReceived: report.packetsReceived,
-            bytesReceived: bytes,
-            framesDecoded: decoded,
-            framesDropped: dropped,
-            fps,
-            mbps,
-            width,
-            height,
-            paused,
-            currentTime: currentTime.toFixed(2)
-          });
-        }
-      }
-    }, 2000);
     ws.onclose = () => { status.textContent = "disconnected"; };
     ws.onerror = () => { status.textContent = "websocket error"; };
   </script>
