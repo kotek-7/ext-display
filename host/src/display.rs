@@ -16,7 +16,8 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const PREVIEW_MAX_SIDE: usize = 1280;
+const PREVIEW_MAX_SIDE: usize = 960;
+const PREVIEW_TARGET_FPS: u32 = 15;
 
 /// UI と配信制御で扱う仮想ディスプレイの大まかな状態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +91,8 @@ pub struct VirtualDisplayTest {
     dispatcher: Option<JoinHandle<()>>,
     current_frame: Option<CapturedFrame>,
     texture: Option<egui::TextureHandle>,
+    last_texture_update_at: Option<Instant>,
+    last_textured_frame_at: Option<Instant>,
     started_at: Option<Instant>,
     state_changed_at: Instant,
 }
@@ -139,6 +142,8 @@ impl Default for VirtualDisplayTest {
             dispatcher: None,
             current_frame: None,
             texture: None,
+            last_texture_update_at: None,
+            last_textured_frame_at: None,
             started_at: None,
             state_changed_at: now,
         }
@@ -176,6 +181,8 @@ impl VirtualDisplayTest {
                 }
                 self.texture = None;
                 self.current_frame = None;
+                self.last_texture_update_at = None;
+                self.last_textured_frame_at = None;
                 self.spawn_dispatcher(ctx.clone());
             }
             Err(message) => {
@@ -199,6 +206,15 @@ impl VirtualDisplayTest {
         self.capture_status = "停止中".to_owned();
         self.current_frame = None;
         self.texture = None;
+        self.last_texture_update_at = None;
+        self.last_textured_frame_at = None;
+        if let Ok(mut shared) = self.shared.lock() {
+            *shared = DisplaySnapshot::default();
+            shared.state = DisplayState::Stopped;
+            shared.status_message = self.status_message.clone();
+            shared.capture_status = self.capture_status.clone();
+            shared.state_changed_at = Some(self.state_changed_at);
+        }
         if let Ok(mut frame_source) = self.frame_source.lock() {
             *frame_source = None;
         }
@@ -280,9 +296,29 @@ impl VirtualDisplayTest {
                 .map(|frame| frame.captured_at)
         {
             self.current_frame = snapshot.current_frame;
+        }
+
+        if self.preview_update_due() {
             self.update_texture(ctx);
+            if let Some(frame) = &self.current_frame {
+                self.last_textured_frame_at = Some(frame.captured_at);
+                self.last_texture_update_at = Some(Instant::now());
+            }
             ctx.request_repaint();
         }
+    }
+
+    fn preview_update_due(&self) -> bool {
+        let Some(frame) = &self.current_frame else {
+            return false;
+        };
+        if self.last_textured_frame_at == Some(frame.captured_at) {
+            return false;
+        }
+        let Some(updated_at) = self.last_texture_update_at else {
+            return true;
+        };
+        updated_at.elapsed() >= Duration::from_secs_f32(1.0 / PREVIEW_TARGET_FPS as f32)
     }
 
     fn spawn_dispatcher(&mut self, repaint_ctx: egui::Context) {

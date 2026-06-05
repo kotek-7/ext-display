@@ -580,14 +580,11 @@ fn grab_and_send_frame(
         return GrabOutcome { sent_frame: false };
     }
 
-    buffer.base_rgba = convert_to_rgba(&buffer.pixels, pixel_format);
-    let rgba = compose_cursor(
-        &buffer.base_rgba,
-        [buffer.width, buffer.height],
-        event_state,
-    )
-    .map(Arc::from)
-    .unwrap_or_else(|| Arc::from(buffer.base_rgba.clone().into_boxed_slice()));
+    let base_rgba = Arc::from(convert_to_rgba(&buffer.pixels, pixel_format).into_boxed_slice());
+    let rgba = compose_cursor(&base_rgba, [buffer.width, buffer.height], event_state)
+        .map(Arc::from)
+        .unwrap_or_else(|| Arc::clone(&base_rgba));
+    buffer.base_rgba = base_rgba;
     let frame = CapturedFrame {
         size: [buffer.width, buffer.height],
         rgba,
@@ -608,16 +605,16 @@ fn send_cached_frame_with_cursor(
     if buffer.base_rgba.is_empty() {
         return false;
     }
-    let Some(rgba) = compose_cursor(
+    let rgba = compose_cursor(
         &buffer.base_rgba,
         [buffer.width, buffer.height],
         event_state,
-    ) else {
-        return false;
-    };
+    )
+    .map(|rgba| Arc::from(rgba.into_boxed_slice()))
+    .unwrap_or_else(|| Arc::clone(&buffer.base_rgba));
     let frame = CapturedFrame {
         size: [buffer.width, buffer.height],
-        rgba: Arc::from(rgba.into_boxed_slice()),
+        rgba,
         captured_at: Instant::now(),
     };
     profile::count("evdi.cursor_frame", 1);
@@ -682,6 +679,10 @@ fn convert_to_rgba(source: &[u8], pixel_format: u32) -> Vec<u8> {
     let _span = profile::span("evdi.convert_to_rgba");
     // EVDI/DRM の 32bpp format は byte order が複数あり得る。
     // appsrc と egui preview は RGBA に統一し、XRGB 系は alpha を 255 として扱う。
+    if pixel_format == DRM_FORMAT_ABGR8888 {
+        return source.to_vec();
+    }
+
     let mut rgba = Vec::with_capacity(source.len());
     // SAFETY: capacity は source.len() 分確保済みで、下の loop は
     // chunks_exact(4) ごとに必ず 4 bytes 書き込む。EVDI buffer は 32bpp 前提で
@@ -690,43 +691,50 @@ fn convert_to_rgba(source: &[u8], pixel_format: u32) -> Vec<u8> {
         rgba.set_len(source.len());
     }
 
-    for index in (0..source.len()).step_by(BYTES_PER_PIXEL) {
-        let src = &source[index..index + BYTES_PER_PIXEL];
-        let dst = &mut rgba[index..index + BYTES_PER_PIXEL];
-        match pixel_format {
-            DRM_FORMAT_XBGR8888 => {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
-            }
-            DRM_FORMAT_ABGR8888 => {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = src[3];
-            }
-            DRM_FORMAT_ARGB8888 => {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            }
-            DRM_FORMAT_XRGB8888 => {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
-            _ => {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
+    match pixel_format {
+        DRM_FORMAT_XBGR8888 => {
+            convert_words(source, &mut rgba, |pixel| pixel | 0xff00_0000);
+        }
+        DRM_FORMAT_ARGB8888 => {
+            convert_words(source, &mut rgba, bgrx_to_rgba_word);
+        }
+        DRM_FORMAT_XRGB8888 => {
+            convert_words(source, &mut rgba, |pixel| {
+                bgrx_to_rgba_word(pixel) | 0xff00_0000
+            });
+        }
+        _ => {
+            convert_words(source, &mut rgba, |pixel| {
+                bgrx_to_rgba_word(pixel) | 0xff00_0000
+            });
         }
     }
     rgba
+}
+
+fn convert_words(source: &[u8], destination: &mut [u8], convert: impl Fn(u32) -> u32) {
+    debug_assert_eq!(source.len(), destination.len());
+    debug_assert_eq!(source.len() % BYTES_PER_PIXEL, 0);
+
+    for index in (0..source.len()).step_by(BYTES_PER_PIXEL) {
+        // SAFETY: `index` は 4 bytes 刻みで、source/destination は同じ長さかつ
+        // 32bpp buffer として確保されている。alignment は保証しないため unaligned を使う。
+        unsafe {
+            let src = source.as_ptr().add(index).cast::<u32>().read_unaligned();
+            destination
+                .as_mut_ptr()
+                .add(index)
+                .cast::<u32>()
+                .write_unaligned(convert(src));
+        }
+    }
+}
+
+fn bgrx_to_rgba_word(pixel: u32) -> u32 {
+    (pixel & 0xff00_0000)
+        | ((pixel & 0x00ff_0000) >> 16)
+        | (pixel & 0x0000_ff00)
+        | ((pixel & 0x0000_00ff) << 16)
 }
 
 /// libevdi に登録する capture buffer。
@@ -738,7 +746,7 @@ struct RegisteredBuffer {
     width: usize,
     height: usize,
     pixels: Vec<u8>,
-    base_rgba: Vec<u8>,
+    base_rgba: Arc<[u8]>,
     rects: Vec<EvdiRect>,
 }
 
@@ -763,7 +771,7 @@ impl RegisteredBuffer {
             width,
             height,
             pixels: vec![0; byte_len],
-            base_rgba: Vec::new(),
+            base_rgba: Arc::from([]),
             rects: vec![EvdiRect::default(); MAX_DIRTY_RECTS],
         };
         // SAFETY: libevdi へ渡す pointers は buffer が所有する Vec の内部領域を指す。

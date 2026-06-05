@@ -70,6 +70,15 @@ pub fn count(name: &'static str, value: u64) {
     }
 }
 
+/// `name` の millisecond 値を sample として記録する。
+///
+/// 出力は span と同じ `total_ms` / `avg_ms` / `max_ms` に集約される。
+pub fn sample_ms(name: &'static str, value_ms: f64) {
+    if let Some(profiler) = active_profiler() {
+        profiler.metric(name).sample_ms(value_ms);
+    }
+}
+
 fn active_profiler() -> Option<Arc<Profiler>> {
     PROFILER.get().and_then(Clone::clone)
 }
@@ -181,6 +190,18 @@ struct Metric {
 impl Metric {
     fn record(&self, duration: Duration) {
         let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        self.record_ns(ns);
+    }
+
+    fn sample_ms(&self, value_ms: f64) {
+        if !value_ms.is_finite() || value_ms < 0.0 {
+            return;
+        }
+        let ns = (value_ms * 1_000_000.0).min(u64::MAX as f64) as u64;
+        self.record_ns(ns);
+    }
+
+    fn record_ns(&self, ns: u64) {
         self.count.fetch_add(1, Ordering::Relaxed);
         self.total_ns.fetch_add(ns, Ordering::Relaxed);
         self.max_ns.fetch_max(ns, Ordering::Relaxed);

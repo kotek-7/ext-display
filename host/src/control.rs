@@ -11,8 +11,13 @@ use eframe::egui;
 use serde::Serialize;
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -25,6 +30,21 @@ pub enum ControlCommand {
     StreamStart,
     StreamStop,
     Shutdown,
+}
+
+pub struct ControlRequest {
+    pub command: ControlCommand,
+    responder: mpsc::Sender<ControlCommandResult>,
+}
+
+impl ControlRequest {
+    pub fn complete(self, status: ControlStatus) {
+        let _ = self.responder.send(ControlCommandResult { status });
+    }
+}
+
+struct ControlCommandResult {
+    status: ControlStatus,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -41,7 +61,7 @@ pub struct ControlStatus {
 }
 
 pub struct ControlEndpoint {
-    receiver: mpsc::Receiver<ControlCommand>,
+    receiver: mpsc::Receiver<ControlRequest>,
     status: Arc<Mutex<ControlStatus>>,
     server: ControlServer,
 }
@@ -74,7 +94,7 @@ impl ControlEndpoint {
         }
     }
 
-    pub fn try_recv(&self) -> Option<ControlCommand> {
+    pub fn try_recv(&self) -> Option<ControlRequest> {
         self.receiver.try_recv().ok()
     }
 
@@ -92,18 +112,22 @@ impl ControlEndpoint {
 struct ControlServer {
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
+    wake_stop: Arc<AtomicBool>,
+    wake_join: Option<JoinHandle<()>>,
     address: SocketAddr,
 }
 
 impl ControlServer {
     fn start(
         port: u16,
-        sender: mpsc::Sender<ControlCommand>,
+        sender: mpsc::Sender<ControlRequest>,
         status: Arc<Mutex<ControlStatus>>,
         ctx: egui::Context,
     ) -> Result<Self, String> {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let (address_tx, address_rx) = mpsc::channel();
+        let wake_stop = Arc::new(AtomicBool::new(false));
+        let wake_join = spawn_wake_thread(ctx.clone(), Arc::clone(&wake_stop));
         let join = thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -176,6 +200,8 @@ impl ControlServer {
         Ok(Self {
             shutdown: Some(shutdown),
             join: Some(join),
+            wake_stop,
+            wake_join: Some(wake_join),
             address,
         })
     }
@@ -190,6 +216,12 @@ impl Drop for ControlServer {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
+        self.wake_stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.wake_join.take() {
+            if let Err(error) = join.join() {
+                log::warn!("control wake thread join failed: {error:?}");
+            }
+        }
         if let Some(join) = self.join.take() {
             if let Err(error) = join.join() {
                 log::warn!("control API join failed: {error:?}");
@@ -198,9 +230,18 @@ impl Drop for ControlServer {
     }
 }
 
+fn spawn_wake_thread(ctx: egui::Context, stop_flag: Arc<AtomicBool>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            thread::sleep(Duration::from_millis(50));
+        }
+    })
+}
+
 #[derive(Clone)]
 struct ControlState {
-    sender: mpsc::Sender<ControlCommand>,
+    sender: mpsc::Sender<ControlRequest>,
     status: Arc<Mutex<ControlStatus>>,
     ctx: egui::Context,
 }
@@ -208,7 +249,10 @@ struct ControlState {
 #[derive(Serialize)]
 struct CommandResponse {
     accepted: bool,
+    completed: bool,
     command: &'static str,
+    status: Option<ControlStatus>,
+    error: Option<String>,
 }
 
 async fn status_handler(State(state): State<ControlState>) -> impl IntoResponse {
@@ -241,10 +285,39 @@ fn send_command(
     command: ControlCommand,
     name: &'static str,
 ) -> Json<CommandResponse> {
-    let accepted = state.sender.send(command).is_ok();
-    state.ctx.request_repaint();
-    Json(CommandResponse {
-        accepted,
-        command: name,
-    })
+    let (response_tx, response_rx) = mpsc::channel();
+    let request = ControlRequest {
+        command,
+        responder: response_tx,
+    };
+    let accepted = state.sender.send(request).is_ok();
+    state.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    if !accepted {
+        return Json(CommandResponse {
+            accepted: false,
+            completed: false,
+            command: name,
+            status: None,
+            error: Some("control command を送信できません".to_owned()),
+        });
+    }
+
+    match response_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => Json(CommandResponse {
+            accepted: true,
+            completed: true,
+            command: name,
+            status: Some(result.status),
+            error: None,
+        }),
+        Err(error) => Json(CommandResponse {
+            accepted: true,
+            completed: false,
+            command: name,
+            status: state.status.lock().ok().map(|status| status.clone()),
+            error: Some(format!(
+                "control command の処理完了を待てませんでした: {error}"
+            )),
+        }),
+    }
 }
